@@ -3233,7 +3233,7 @@ def main() -> None:
                             retry_remaining_drop / max(4.0, float(gravity_rate_estimate))
                             if high_gravity_mode else float("inf")
                         )
-                        if final_retry and retry_time_to_land < 0.60:
+                        if final_retry and retry_time_to_land < 0.90:
                             print(
                                 f"  Финальный импульс A/D пропущен: до приземления "
                                 f"≈{retry_time_to_land:.2f} с; перехожу к безопасному "
@@ -3247,7 +3247,9 @@ def main() -> None:
                         )
                         if hasattr(controller, "user32"):
                             if final_retry:
-                                feedback_capture = min(0.180, max(0.080, capture_latency_estimate * 1.60))
+                                # Budget for both the longer key pulse and the
+                                # full confirmation grace, not just one screenshot.
+                                feedback_capture = min(0.360, max(0.280, capture_latency_estimate * 2.20))
                             elif high_gravity_mode and retry_time_to_land >= 0.60:
                                 feedback_capture = min(0.120, max(0.060, capture_latency_estimate * 1.20))
                             else:
