@@ -71,6 +71,61 @@ def _diagnostic_board_rows(board) -> list[str] | None:
         return None
 
 
+def _append_movement_trace(path, trace: dict, event: str, details: dict) -> None:
+    """Persist retry telemetry and a compact image contact sheet only on abnormal moves."""
+    payload = dict(details)
+    payload["attempts"] = list(trace.get("attempts", []))
+    payload["frame_samples"] = list(trace.get("samples", []))
+    frame_items = list(trace.get("_frames", []))[-12:]
+    if frame_items:
+        try:
+            log_target = Path(path).expanduser()
+            frame_dir = log_target.parent / f"{log_target.stem}_frames"
+            frame_dir.mkdir(parents=True, exist_ok=True)
+            tile_width, tile_height = 640, 390
+            tiles = []
+            for metadata, source_frame in frame_items:
+                if not isinstance(source_frame, np.ndarray) or source_frame.size == 0:
+                    continue
+                height, width = source_frame.shape[:2]
+                scale = min(tile_width / max(1, width), 350 / max(1, height), 1.0)
+                new_width = max(1, int(round(width * scale)))
+                new_height = max(1, int(round(height * scale)))
+                resized = cv2.resize(source_frame, (new_width, new_height),
+                                     interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+                tile = np.zeros((tile_height, tile_width, 3), dtype=np.uint8)
+                label = (
+                    f"a{metadata.get('attempt', '?')} {metadata.get('phase', '?')} "
+                    f"f{metadata.get('frame_index', '?')} "
+                    f"x{metadata.get('x', '?')} y{metadata.get('y', '?')} "
+                    f"r{metadata.get('rotation', '?')} "
+                    f"{metadata.get('elapsed_ms', 0):.0f}ms"
+                )
+                cv2.putText(tile, label[:92], (8, 23), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.52, (235, 235, 235), 1, cv2.LINE_AA)
+                x_offset = max(0, (tile_width - new_width) // 2)
+                y_offset = 32 + max(0, (350 - new_height) // 2)
+                tile[y_offset:y_offset + new_height, x_offset:x_offset + new_width] = resized
+                tiles.append(tile)
+            if tiles:
+                columns = 2
+                rows = (len(tiles) + columns - 1) // columns
+                sheet = np.zeros((rows * tile_height, columns * tile_width, 3), dtype=np.uint8)
+                for index, tile in enumerate(tiles):
+                    row, column = divmod(index, columns)
+                    y0, x0 = row * tile_height, column * tile_width
+                    sheet[y0:y0 + tile_height, x0:x0 + tile_width] = tile
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                frame_path = frame_dir / f"{stamp}_{event}.jpg"
+                if cv2.imwrite(str(frame_path), sheet, [cv2.IMWRITE_JPEG_QUALITY, 88]):
+                    payload["frame_file"] = str(frame_path)
+                else:
+                    payload["frame_save_error"] = "cv2.imwrite вернул False"
+        except Exception as exc:
+            payload["frame_save_error"] = f"{type(exc).__name__}: {exc}"
+    append_diagnostic_log(path, event, payload)
+
+
 def _ocr_terminal_text(image: np.ndarray) -> str:
     """Best-effort OCR used only while waiting for an end/new-record screen."""
     try:
@@ -441,16 +496,18 @@ def _update_gravity_rate(previous: float, vertical_drift: int, elapsed: float) -
 
 
 def _horizontal_step_seconds(controller, urgent: bool, correction: bool = False,
-                              high_gravity: bool = False) -> float:
-    """Estimate the same A/D timings that the PostMessage controller actually sends.
+                              high_gravity: bool = False, final_retry: bool = False) -> float:
+    """Estimate actual A/D timings, including the bounded final recovery pulse.
 
-    Normal batches use 22-24 ms pulses, turbo batches use 27-30 ms pulses,
-    and retry/correction taps use 30-35 ms pulses with a longer release gap.
-    The reachable-position planner must budget these real durations; otherwise
-    it can approve a route that expires while the input queue is still running.
+    Normal batches use 22-24 ms pulses, turbo batches 27-30 ms, ordinary
+    corrections 30-35 ms, and the final one-cell probe 50-55 ms. Reachability
+    must budget these actual durations before an input is sent.
     """
     if hasattr(controller, "user32"):
-        if correction:
+        if final_retry:
+            hold = min(max(float(getattr(controller, "move_hold_seconds", 0.018)), 0.050), 0.055)
+            gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.010), 0.014)
+        elif correction:
             hold = min(max(float(getattr(controller, "move_hold_seconds", 0.018)), 0.030), 0.035)
             gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.005), 0.008)
         elif high_gravity:
@@ -1440,7 +1497,9 @@ def wait_for_stable_active_pose(source, config, reference, expected_name: str,
                                 previous_x: int | None = None,
                                 no_progress_grace_seconds: float = 0.045,
                                 min_settle_seconds: float = 0.0,
-                                motion_direction: int | None = None):
+                                motion_direction: int | None = None,
+                                diagnostic_trace: dict | None = None,
+                                diagnostic_context: dict | None = None):
     """Track each fresh frame from the last observed pose, never from a stale anchor.
 
     The previous implementation reused the first reference pose for every WGC
@@ -1465,11 +1524,20 @@ def wait_for_stable_active_pose(source, config, reference, expected_name: str,
     required = max(1, int(stable_frames))
     last_reason = "нет свежего кадра"
 
-    for _ in range(max(2, int(max_frames))):
+    for frame_index in range(max(2, int(max_frames))):
         try:
             frame = grab_frame(source, fresh=True, timeout=0.8)
         except Exception as exc:
             last_reason = f"ошибка захвата кадра: {exc}"
+            if diagnostic_trace is not None:
+                samples = diagnostic_trace.setdefault("samples", [])
+                sample = dict(diagnostic_context or {})
+                sample.update({
+                    "frame_index": frame_index + 1,
+                    "elapsed_ms": round((time.monotonic() - wait_started) * 1000.0, 1),
+                    "capture_error": f"{type(exc).__name__}: {exc}",
+                })
+                samples.append(sample)
             continue
 
         obs = get_observation(
@@ -1478,6 +1546,41 @@ def wait_for_stable_active_pose(source, config, reference, expected_name: str,
             expected_rotation=reference.rotation, max_y_drift=max_y_drift
         )
         last_frame, last_obs = frame, obs
+        if diagnostic_trace is not None:
+            sample = dict(diagnostic_context or {})
+            sample.update({
+                "frame_index": frame_index + 1,
+                "elapsed_ms": round((time.monotonic() - wait_started) * 1000.0, 1),
+                "recognized": bool(obs.active is not None and obs.active.name == expected_name),
+                "debug": str(obs.debug_message)[:240],
+            })
+            if obs.active is not None:
+                sample.update({
+                    "piece": obs.active.name,
+                    "x": int(obs.active.x),
+                    "y": int(obs.active.y),
+                    "rotation": int(obs.active.rotation),
+                    "visible_cells": len(obs.active.cells),
+                })
+            if obs.locked_board is not None:
+                observed_for_trace = np.asarray(obs.locked_board, dtype=np.uint8)
+                sample["locked_board_same"] = bool(
+                    observed_for_trace.shape == expected_arr.shape
+                    and np.array_equal(observed_for_trace, expected_arr)
+                )
+            samples = diagnostic_trace.setdefault("samples", [])
+            samples.append(sample)
+            if len(samples) > 240:
+                del samples[:-240]
+            frame_samples = diagnostic_trace.setdefault("_frames", [])
+            trace_frame = frame
+            if frame.ndim == 3 and frame.shape[1] > 640:
+                trace_width = 640
+                trace_height = max(1, int(round(frame.shape[0] * trace_width / frame.shape[1])))
+                trace_frame = cv2.resize(frame, (trace_width, trace_height), interpolation=cv2.INTER_AREA)
+            frame_samples.append((sample, trace_frame.copy()))
+            if len(frame_samples) > 12:
+                del frame_samples[:-12]
 
         if obs.active is None or obs.active.name != expected_name:
             last_reason = obs.debug_message
@@ -1646,7 +1749,7 @@ def main() -> None:
     parser.add_argument("--auto-restart", action="store_true",
                         help="wait for Game Over / New Record / «Ещё раз», restart, and keep playing forever")
     parser.add_argument("--diagnostics-log", default="agent_diagnostics.log",
-                        help="append recoverable stops and exceptions here (JSONL, UTF-8)")
+                        help="JSONL movement retries/recoveries/stops; contact sheets are saved beside the log")
     parser.add_argument("--max-moves", type=int, default=2000,
                         help="move limit; ignored when --auto-restart is enabled")
     parser.add_argument("--no-lookahead", action="store_true", help="do not use the detected next piece")
@@ -1765,8 +1868,9 @@ def main() -> None:
               "жду новый спавн или Game Over / New Record / кнопку «Ещё раз», "
               "затем продолжаю либо перезапускаю партию.")
     if args.execute and args.continuous and args.input_backend == "postmessage":
-        print("Защита от лагов: адаптивное подтверждение A/D; в турбо-режиме — "
-              "короткая пассивная проверка до 4-6 свежих кадров без дублирующих нажатий.")
+        print("Защита A/D: 2 стабильных кадра, ожидание с учётом запаса падения, "
+              "до 3 ступеней подтверждения и финальный одиночный импульс; "
+              "при невозможности сдвига — безопасный пересчёт по текущей колонке.")
 
     diagnostics_path = Path(args.diagnostics_log).expanduser()
     print(f"Журнал диагностики: {diagnostics_path.resolve()}")
@@ -2764,41 +2868,79 @@ def main() -> None:
                 confirmed_obs = pose_obs
                 if delta_x:
                     movement_failed = False
+                    movement_trace = {"attempts": [], "samples": [], "_frames": []}
+                    stay_fallback_used = False
                     initial_target_x = int(move.x)
                     move_key = 'D' if delta_x > 0 else 'A'
                     print(f"  Пакетный сдвиг {move_key}: {abs(delta_x)} клет(ок)" +
                           (" (быстрый режим с первого хода)" if hasattr(controller, "user32") else
                            (" (быстрый режим)" if urgent_mode else "")))
 
-                    def send_and_confirm(delta: int, *, retry: bool = False):
-                        """Send one directional batch and confirm it with a short, monotonic tracker."""
+                    def send_and_confirm(delta: int, *, retry: bool = False, final_retry: bool = False):
+                        """Send a bounded A/D action and trace every fresh frame used to confirm it."""
                         nonlocal capture_latency_estimate
                         action_started_local = time.monotonic()
                         postmessage_fast = hasattr(controller, "user32")
                         set_high_gravity = getattr(controller, "set_high_gravity_mode", None)
                         if callable(set_high_gravity):
                             set_high_gravity(high_gravity_mode)
+
+                        attempt_number = len(movement_trace["attempts"]) + 1
+                        phase = "final_retry" if final_retry else ("retry" if retry else "initial")
+                        drop_before = drop_and_lock(
+                            working_locked_board, current.name, current.x,
+                            current.rotation, start_y=current.y,
+                        )
+                        remaining_drop = int(drop_before[2]) if drop_before is not None else None
+                        estimated_land_seconds = (
+                            remaining_drop / max(4.0, float(gravity_rate_estimate))
+                            if remaining_drop is not None and high_gravity_mode else None
+                        )
+                        attempt_record = {
+                            "attempt": attempt_number,
+                            "phase": phase,
+                            "delta": int(delta),
+                            "key": "D" if delta > 0 else "A",
+                            "from": {
+                                "piece": current.name, "x": int(current.x),
+                                "y": int(current.y), "rotation": int(current.rotation),
+                                "visible_cells": len(current.cells),
+                            },
+                            "gravity_rate_before": round(float(gravity_rate_estimate), 4),
+                            "remaining_drop_before": remaining_drop,
+                            "estimated_time_to_land_seconds": (
+                                round(float(estimated_land_seconds), 4)
+                                if estimated_land_seconds is not None else None
+                            ),
+                            "capture_latency_before": round(float(capture_latency_estimate), 4),
+                            "input_profile": None,
+                        }
+                        movement_trace["attempts"].append(attempt_record)
+
                         if postmessage_fast:
-                            if retry and abs(delta) == 1:
-                                # Retry a missed one-cell correction with the
-                                # controller's stronger 30-35 ms pulse.
+                            if final_retry and abs(delta) == 1:
+                                final_action = getattr(
+                                    controller, "move_horizontal_final_retry",
+                                    getattr(controller, "move_horizontal_retry", controller.move_horizontal),
+                                )
+                                final_action(delta)
+                                attempt_record["input_profile"] = "final_retry_50-55ms"
+                            elif retry and abs(delta) == 1:
                                 retry_action = getattr(
                                     controller, "move_horizontal_retry",
                                     getattr(controller, "move_horizontal_fast_correction",
                                             controller.move_horizontal_urgent),
                                 )
                                 retry_action(delta)
+                                attempt_record["input_profile"] = "retry_30-35ms"
                             elif high_gravity_mode:
-                                # Do not keep using the 22-24 ms first-turn
-                                # profile in turbo mode. Cristalix occasionally
-                                # drops/coalesces queued taps at late gravity;
-                                # use the controller's 27-30 ms urgent batch.
                                 urgent_action = getattr(
                                     controller, "move_horizontal_urgent",
                                     getattr(controller, "move_horizontal_high_gravity",
                                             controller.move_horizontal_fast),
                                 )
                                 urgent_action(delta)
+                                attempt_record["input_profile"] = "high_gravity_27-30ms"
                             else:
                                 fast_action = getattr(
                                     controller, "move_horizontal_fast",
@@ -2806,38 +2948,56 @@ def main() -> None:
                                             controller.move_horizontal_urgent),
                                 )
                                 fast_action(delta)
+                                attempt_record["input_profile"] = "fast_22-24ms"
                         elif retry and abs(delta) == 1:
                             retry_move = getattr(
                                 controller, "move_horizontal_correction",
                                 getattr(controller, "move_horizontal_retry", controller.move_horizontal),
                             )
                             retry_move(delta)
+                            attempt_record["input_profile"] = "foreground_retry"
                         elif urgent_mode:
                             fast_move = getattr(controller, "move_horizontal_urgent", controller.move_horizontal)
                             fast_move(delta)
+                            attempt_record["input_profile"] = "foreground_urgent"
                         else:
                             batch_move = getattr(controller, "move_horizontal_batched", controller.move_horizontal)
                             batch_move(delta)
+                            attempt_record["input_profile"] = "foreground_batch"
 
+                        input_elapsed = max(0.0, time.monotonic() - action_started_local)
+                        attempt_record["input_elapsed_ms"] = round(input_elapsed * 1000.0, 1)
                         capture_started = time.monotonic()
+                        diagnostic_context = {
+                            "turn": int(moves_done + 1),
+                            "attempt": attempt_number,
+                            "phase": phase,
+                            "delta": int(delta),
+                            "key": "D" if delta > 0 else "A",
+                            "start_x": int(current.x),
+                            "start_y": int(current.y),
+                            "gravity_rate": round(float(gravity_rate_estimate), 3),
+                        }
                         if postmessage_fast:
-                            # Fast from the first turn, but still wait for two
-                            # consecutive fresh poses. If the key has not yet
-                            # been consumed, do not immediately queue a second
-                            # tap: first give the existing input a longer passive
-                            # window to arrive during a temporary server/client lag.
-                            motion_direction = 1 if delta > 0 else -1
-                            # Do not freeze for 10-16 frames after a missed tap:
-                            # that costs several gravity steps. Keep the first
-                            # confirmation short, then take only a few passive
-                            # frames to let a genuinely delayed message arrive.
                             if high_gravity_mode:
-                                # At late gravity two fresh frames are still
-                                # required, but a long grace window lets the
-                                # piece fall several extra rows before feedback.
-                                adaptive_grace = max(0.010, min(0.025, capture_latency_estimate * 0.25))
-                                adaptive_settle = max(0.003, min(0.008, capture_latency_estimate * 0.10))
-                                confirm_frames = max(3, min(4, int(round(adaptive_grace * 75.0)) + 2))
+                                # Keep a short loop when the piece is almost down,
+                                # but stop treating a 2-frame timeout as proof that
+                                # an already-posted key was ignored.
+                                if estimated_land_seconds is not None and estimated_land_seconds >= 0.60:
+                                    if final_retry:
+                                        adaptive_grace, adaptive_settle, confirm_frames = 0.125, 0.025, 12
+                                    else:
+                                        adaptive_grace, adaptive_settle, confirm_frames = 0.060, 0.012, 8
+                                elif estimated_land_seconds is not None and estimated_land_seconds >= 0.30:
+                                    if final_retry:
+                                        adaptive_grace, adaptive_settle, confirm_frames = 0.060, 0.014, 7
+                                    else:
+                                        adaptive_grace, adaptive_settle, confirm_frames = 0.035, 0.008, 5
+                                else:
+                                    if final_retry:
+                                        adaptive_grace, adaptive_settle, confirm_frames = 0.025, 0.006, 4
+                                    else:
+                                        adaptive_grace, adaptive_settle, confirm_frames = 0.014, 0.003, 3
                             else:
                                 adaptive_grace = max(0.040, min(0.100, capture_latency_estimate * 1.20))
                                 adaptive_settle = max(0.012, min(0.035, capture_latency_estimate * 0.45))
@@ -2851,7 +3011,9 @@ def main() -> None:
                                 previous_x=current.x,
                                 no_progress_grace_seconds=adaptive_grace,
                                 min_settle_seconds=adaptive_settle,
-                                motion_direction=motion_direction,
+                                motion_direction=1 if delta > 0 else -1,
+                                diagnostic_trace=movement_trace,
+                                diagnostic_context=diagnostic_context,
                             )
                             no_horizontal_progress = (
                                 out_obs is not None and out_obs.active is not None
@@ -2866,15 +3028,18 @@ def main() -> None:
                                     and out_obs.active.name == current.name else current
                                 )
                                 if high_gravity_mode:
-                                    lag_grace_frames = min(
-                                        3, max(2, int(round(capture_latency_estimate * 10.0)) + 1)
-                                    )
-                                    late_no_progress_grace = max(
-                                        0.018, min(0.040, adaptive_grace * 1.35)
-                                    )
-                                    late_min_settle = max(
-                                        0.004, min(0.010, adaptive_settle * 1.25)
-                                    )
+                                    if estimated_land_seconds is not None and estimated_land_seconds >= 0.60:
+                                        lag_grace_frames = 12 if final_retry else 9
+                                        late_no_progress_grace = 0.160 if final_retry else 0.095
+                                        late_min_settle = 0.035 if final_retry else 0.020
+                                    elif estimated_land_seconds is not None and estimated_land_seconds >= 0.30:
+                                        lag_grace_frames = 7 if final_retry else 5
+                                        late_no_progress_grace = 0.070 if final_retry else 0.045
+                                        late_min_settle = 0.015 if final_retry else 0.010
+                                    else:
+                                        lag_grace_frames = 3 if final_retry else 2
+                                        late_no_progress_grace = 0.025 if final_retry else 0.018
+                                        late_min_settle = 0.006 if final_retry else 0.004
                                 else:
                                     lag_grace_frames = min(
                                         12, max(8, int(round(capture_latency_estimate * 30.0)))
@@ -2897,7 +3062,9 @@ def main() -> None:
                                     previous_x=current.x,
                                     no_progress_grace_seconds=late_no_progress_grace,
                                     min_settle_seconds=late_min_settle,
-                                    motion_direction=motion_direction,
+                                    motion_direction=1 if delta > 0 else -1,
+                                    diagnostic_trace=movement_trace,
+                                    diagnostic_context={**diagnostic_context, "phase": phase + "_passive"},
                                 )
                                 if late_error is None:
                                     out_frame, out_obs, out_error = late_frame, late_obs, None
@@ -2906,7 +3073,7 @@ def main() -> None:
                                 else:
                                     out_error = (
                                         f"первое ожидание: {out_error}; "
-                                        f"короткая повторная синхронизация: {late_error}"
+                                        f"пассивная проверка: {late_error}"
                                     )
                         else:
                             out_frame, out_obs, out_error = wait_for_stable_active_pose(
@@ -2919,31 +3086,32 @@ def main() -> None:
                                 no_progress_grace_seconds=0.20,
                                 min_settle_seconds=0.075,
                                 motion_direction=1 if delta > 0 else -1,
+                                diagnostic_trace=movement_trace,
+                                diagnostic_context=diagnostic_context,
                             )
-                            if (out_error is not None and out_obs is not None
-                                    and out_obs.active is not None and out_obs.locked_board is not None):
-                                out_frame_2, out_obs_2, out_error_2 = wait_for_stable_active_pose(
-                                    capture, config, out_obs.active, current.name,
-                                    working_locked_board, out_obs.active.x,
-                                    stable_frames=3,
-                                    max_frames=12,
-                                    max_y_drift=22.0,
-                                    previous_x=out_obs.active.x,
-                                    no_progress_grace_seconds=0.08,
-                                    min_settle_seconds=0.035,
-                                    motion_direction=1 if delta > 0 else -1,
-                                )
-                                if out_error_2 is None:
-                                    out_frame, out_obs, out_error = out_frame_2, out_obs_2, None
-                                else:
-                                    out_error = f"первое ожидание: {out_error}; короткая повторная синхронизация: {out_error_2}"
 
                         capture_elapsed = max(0.005, time.monotonic() - capture_started)
                         capture_sample = min(0.450, capture_elapsed)
+                        capture_latency_before = capture_latency_estimate
                         capture_latency_estimate = max(
                             0.008, min(0.450, 0.65 * capture_latency_estimate + 0.35 * capture_sample)
                         )
                         elapsed_local = max(0.001, time.monotonic() - action_started_local)
+                        final_active = out_obs.active if out_obs is not None else None
+                        attempt_record.update({
+                            "capture_elapsed_ms": round(capture_elapsed * 1000.0, 1),
+                            "total_elapsed_ms": round(elapsed_local * 1000.0, 1),
+                            "capture_latency_after": round(float(capture_latency_estimate), 4),
+                            "result_error": out_error,
+                            "observed": None if final_active is None else {
+                                "piece": final_active.name, "x": int(final_active.x),
+                                "y": int(final_active.y), "rotation": int(final_active.rotation),
+                                "visible_cells": len(final_active.cells),
+                            },
+                            "vision_debug": (
+                                str(out_obs.debug_message)[:300] if out_obs is not None else None
+                            ),
+                        })
                         return out_frame, out_obs, out_error, elapsed_local
 
                     # Phase 1: one compact batch in the planned direction.
@@ -3056,12 +3224,35 @@ def main() -> None:
 
                         urgent_mode = _urgent_control_mode(current, gravity_rate_estimate) or hasattr(controller, "user32")
                         high_gravity_mode = _high_gravity_mode(current, gravity_rate_estimate)
+                        final_retry = no_progress_attempts >= 2
+                        retry_drop = drop_and_lock(
+                            working_locked_board, current.name, current.x,
+                            current.rotation, start_y=current.y,
+                        )
+                        retry_remaining_drop = int(retry_drop[2]) if retry_drop is not None else 0
+                        retry_time_to_land = (
+                            retry_remaining_drop / max(4.0, float(gravity_rate_estimate))
+                            if high_gravity_mode else float("inf")
+                        )
+                        if final_retry and retry_time_to_land < 0.60:
+                            print(
+                                f"  Финальный импульс A/D пропущен: до приземления "
+                                f"≈{retry_time_to_land:.2f} с; перехожу к безопасному "
+                                "пересчёту из текущей позиции."
+                            )
+                            break
                         correction_step = _horizontal_step_seconds(
                             controller, urgent_mode, correction=True,
                             high_gravity=high_gravity_mode,
+                            final_retry=final_retry,
                         )
                         if hasattr(controller, "user32"):
-                            feedback_capture = min(0.040, max(0.020, capture_latency_estimate))
+                            if final_retry:
+                                feedback_capture = min(0.180, max(0.080, capture_latency_estimate * 1.60))
+                            elif high_gravity_mode and retry_time_to_land >= 0.60:
+                                feedback_capture = min(0.120, max(0.060, capture_latency_estimate * 1.20))
+                            else:
+                                feedback_capture = min(0.040, max(0.020, capture_latency_estimate))
                         elif high_gravity_mode:
                             feedback_capture = min(0.026, max(0.016, capture_latency_estimate))
                         else:
@@ -3097,7 +3288,8 @@ def main() -> None:
                               f"клет. одним пакетом (до цели x={initial_target_x}; факт x={current.x}).")
                         previous_x = int(current.x)
                         out_frame, check, sync_error, elapsed = send_and_confirm(
-                            batch_delta, retry=(no_progress_attempts > 0)
+                            batch_delta, retry=(no_progress_attempts > 0),
+                            final_retry=final_retry,
                         )
                         followup_steps += batch_cells
                         if sync_error is not None:
@@ -3113,9 +3305,10 @@ def main() -> None:
                         if moved == 0:
                             no_progress_attempts += 1
                             print(f"  Пакет не сдвинул фигуру "
-                                  f"({no_progress_attempts}/2 попыток без прогресса).")
-                            if no_progress_attempts >= 2:
-                                print("  Ввод дважды не дал прогресса; дальнейшие нажатия прекращены.")
+                                  f"({no_progress_attempts}/3 подтверждённых попыток без прогресса).")
+                            if no_progress_attempts >= 3:
+                                print("  Даже финальный восстановительный импульс не дал прогресса; "
+                                      "дальше клавиши не отправляются.") 
                                 break
                         elif moved * direction < 0:
                             print("  Наблюдаемое движение оказалось противоположным команде; "
@@ -3298,10 +3491,69 @@ def main() -> None:
                                 "нет допустимого размещения"
                                 if recovery_move is None else str(recovery_move.x)
                             )
-                            print(f"СТОП: выбранная колонка x={initial_target_x} не достигнута "
-                                  f"(факт x={current.x}); повторный стратегический расчёт выбрал "
-                                  f"x={planned_x}. Space не отправлялся, чтобы не портить поле.")
-                            movement_failed = True
+                            # If A/D was genuinely missed, do not end the run
+                            # merely because the original best column is still
+                            # preferred. A fully observed, four-cell piece may
+                            # be hard-dropped in its current column when a
+                            # stay-only simulation independently proves it safe.
+                            verified_active = (
+                                confirmed_obs.active
+                                if confirmed_obs is not None else None
+                            )
+                            verified_board = (
+                                np.asarray(confirmed_obs.locked_board, dtype=np.uint8)
+                                if confirmed_obs is not None and confirmed_obs.locked_board is not None
+                                else None
+                            )
+                            expected_locked = np.asarray(working_locked_board, dtype=np.uint8)
+                            verified_stay_pose = (
+                                verified_active is not None
+                                and verified_active.name == current.name
+                                and int(verified_active.x) == int(current.x)
+                                and int(verified_active.rotation) == int(current.rotation)
+                                and int(verified_active.y) >= 0
+                                and len(verified_active.cells) == 4
+                                and verified_board is not None
+                                and verified_board.shape == expected_locked.shape
+                                and np.array_equal(verified_board, expected_locked)
+                            )
+                            stay_outcome = (
+                                drop_and_lock(
+                                    working_locked_board, current.name, current.x,
+                                    current.rotation, start_y=current.y,
+                                )
+                                if verified_stay_pose else None
+                            )
+                            stay_move = None
+                            if stay_outcome is not None:
+                                stay_move = best_reachable_move(
+                                    working_locked_board, current.name, next_piece,
+                                    start_x=current.x, start_y=current.y,
+                                    rotation=current.rotation,
+                                    max_horizontal_steps=0,
+                                    gravity_rate=0.0,
+                                    horizontal_step_seconds=0.0,
+                                    next_spawn_y=0,
+                                )
+                            if (stay_move is not None
+                                    and int(stay_move.x) == int(current.x)
+                                    and int(stay_move.rotation) == int(current.rotation)):
+                                move = stay_move
+                                recovery_move = stay_move
+                                stay_fallback_used = True
+                                print(
+                                    f"  Цель x={initial_target_x} не достигнута (факт x={current.x}), "
+                                    f"повторный план хотел x={planned_x}; но текущая поза "
+                                    f"{current.name} rot={current.rotation}, x={current.x}, y={current.y} "
+                                    "полностью подтверждена, поле не изменилось, а вертикальный "
+                                    "сброс в этой колонке проверен симулятором. Продолжаю без нового A/D."
+                                )
+                            else:
+                                print(f"СТОП: выбранная колонка x={initial_target_x} не достигнута "
+                                      f"(факт x={current.x}); повторный стратегический расчёт выбрал "
+                                      f"x={planned_x}, а безопасный сброс из текущей колонки "
+                                      "не подтверждён. Space не отправлялся.")
+                                movement_failed = True
                         else:
                             move = recovery_move
                             print(f"  Полный стратегический пересчёт по фактической позиции "
@@ -3309,10 +3561,48 @@ def main() -> None:
                     else:
                         print(f"  Сдвиг подтверждён: x={current.x}")
 
+                    if stay_fallback_used:
+                        _append_movement_trace(
+                            diagnostics_path, movement_trace, "horizontal_move_fallback", {
+                                "move_number": int(moves_done + 1),
+                                "reason": "целевой X не достигнут; выбран проверенный вертикальный сброс из текущей колонки",
+                                "piece": current.name,
+                                "rotation": int(current.rotation),
+                                "actual_x": int(current.x),
+                                "intended_x": int(initial_target_x),
+                                "y": int(current.y),
+                                "gravity_rate_cells_per_second": round(float(gravity_rate_estimate), 4),
+                                "locked_board_rows": _diagnostic_board_rows(working_locked_board),
+                            },
+                        )
+                    elif not movement_failed and len(movement_trace["attempts"]) > 1:
+                        _append_movement_trace(
+                            diagnostics_path, movement_trace, "horizontal_move_recovered", {
+                                "move_number": int(moves_done + 1),
+                                "piece": current.name,
+                                "actual_x": int(current.x),
+                                "intended_x": int(initial_target_x),
+                                "y": int(current.y),
+                                "gravity_rate_cells_per_second": round(float(gravity_rate_estimate), 4),
+                            },
+                        )
+
                     if movement_failed:
                         reason = (
                             "не удалось безопасно подтвердить горизонтальное перемещение/"
                             "коррекцию; Space не отправлялся"
+                        )
+                        _append_movement_trace(
+                            diagnostics_path, movement_trace, "horizontal_move_failed", {
+                                "move_number": int(moves_done + 1),
+                                "reason": reason,
+                                "piece": current.name,
+                                "actual_x": int(current.x),
+                                "intended_x": int(initial_target_x),
+                                "y": int(current.y),
+                                "gravity_rate_cells_per_second": round(float(gravity_rate_estimate), 4),
+                                "locked_board_rows": _diagnostic_board_rows(working_locked_board),
+                            },
                         )
                         if recover_after_agent_stop(
                             "horizontal_movement", reason,
