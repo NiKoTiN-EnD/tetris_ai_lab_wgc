@@ -958,14 +958,20 @@ def _rotation_trail_matches_previous_pose(candidate, reference, expected_board) 
         extras = observed.difference(target_cells)
         if not 1 <= len(extras) <= 2:
             return False
-        previous_cells = {
-            (int(reference.x) + int(dx), int(reference.y) + int(dy))
-            for dx, dy in ROTATIONS[reference.name][reference.rotation]
-            if 0 <= int(reference.x) + int(dx) < WIDTH
-            and 0 <= int(reference.y) + int(dy) < HEIGHT
-        }
-        previous_only = previous_cells.difference(target_cells)
-        return bool(previous_only) and extras == previous_only
+        # Gravity may tick between the key press and the frame capture.
+        # Permit the previous mask at its original row or exactly one row lower;
+        # do not search an unrestricted sweep corridor for a convenient match.
+        for vertical_shift in (0, 1):
+            previous_cells = {
+                (int(reference.x) + int(dx), int(reference.y) + int(dy) + vertical_shift)
+                for dx, dy in ROTATIONS[reference.name][reference.rotation]
+                if 0 <= int(reference.x) + int(dx) < WIDTH
+                and 0 <= int(reference.y) + int(dy) + vertical_shift < HEIGHT
+            }
+            previous_only = previous_cells.difference(target_cells)
+            if previous_only and extras == previous_only:
+                return True
+        return False
     except Exception:
         return False
 
