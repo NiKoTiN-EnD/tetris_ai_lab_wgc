@@ -983,6 +983,7 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
     stable_pose = None
     stable_count = 0
     expected_arr = np.asarray(expected_board, dtype=np.uint8)
+    wait_started = time.monotonic()
 
     for frame_index in range(max(2, int(max_frames))):
         frame = grab_frame(source, fresh=True, timeout=0.8)
@@ -1033,7 +1034,7 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
             sample = dict(diagnostic_context or {})
             sample.update({
                 "frame_index": frame_index + 1,
-                "elapsed_ms": None,
+                "elapsed_ms": round((time.monotonic() - wait_started) * 1000.0, 1),
                 "recognized": bool(
                     candidate.active is not None
                     and candidate.active.name == reference.name
@@ -1070,7 +1071,6 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
                     frame, (trace_width, trace_height), interpolation=cv2.INTER_AREA
                 )
             metadata = dict(sample)
-            metadata["elapsed_ms"] = 0.0
             frame_samples.append((metadata, trace_frame.copy()))
             if len(frame_samples) > 12:
                 del frame_samples[:-12]
@@ -2232,9 +2232,24 @@ def main() -> None:
 
                     now = time.monotonic()
                     if now - last_wait_notice >= 30.0:
+                        recovery_elapsed = round(now - recovery_started, 1)
+                        append_diagnostic_log(
+                            diagnostics_path, "recovery_wait_heartbeat", {
+                                "trigger_stage": str(stage),
+                                "reason": str(reason),
+                                "confirmed_placements": int(moves_done),
+                                "recovery_attempt": int(recovery_attempt),
+                                "seconds_waiting": recovery_elapsed,
+                                "locked_board_rows": _diagnostic_board_rows(recovery_board),
+                                "previous_locked_board_rows": _diagnostic_board_rows(
+                                    previous_locked_for_spawn
+                                ),
+                            }
+                        )
                         print(
                             f"  Всё ещё жду следующую фигуру или экран повтора "
-                            f"({int(now - recovery_started)} с); процесс не завершён."
+                            f"({int(recovery_elapsed)} с); процесс не завершён. "
+                            "Состояние ожидания записано в JSONL."
                         )
                         last_wait_notice = now
 
