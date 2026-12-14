@@ -933,13 +933,14 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
             # rotation trail even though the target pose and locked board are
             # otherwise exact. Accept only this narrow case, and still require
             # two consecutive fresh frames with the same target pose.
-            top_clipped_single_trail = (
-                trail_cells == 1
-                and int(candidate.active.y) < 0
-                and len(candidate.active.cells) == 3
+            top_clipped_rotation_trail = (
+                int(candidate.active.y) < 0
+                and 2 <= len(candidate.active.cells) <= 3
+                and 1 <= trail_cells <= 2
+                and len(candidate.active.cells) + trail_cells == 4
             )
             if (require_clean_rotation_frame and has_rotation_trail
-                    and not top_clipped_single_trail):
+                    and not top_clipped_rotation_trail):
                 # Larger trails still indicate that queued intermediate
                 # rotations may be visible. Do not start A/D until they clear.
                 stable_pose = None
@@ -956,7 +957,7 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
                 stable_count = 1
             required_stable_frames = (
                 max(2, int(stable_frames))
-                if top_clipped_single_trail else max(1, int(stable_frames))
+                if top_clipped_rotation_trail else max(1, int(stable_frames))
             )
             if stable_count >= required_stable_frames:
                 return frame, candidate, True, last_debug
