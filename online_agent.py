@@ -933,23 +933,63 @@ def get_observation(frame: np.ndarray, config: dict, reference=None,
     return obs
 
 
+def _rotation_trail_matches_previous_pose(candidate, reference, expected_board) -> bool:
+    """Return True only when every rotation ghost is an exact remnant of the prior pose.
+
+    This is deliberately stricter than accepting a 2+2 split by cell count:
+    the full occupied delta must be explainable as the requested pose plus
+    precisely the visible cells of the immediately previous orientation.
+    Multi-step PostMessage rotations are serialized so this reference is one
+    actual quarter-turn behind, not several queued turns behind.
+    """
+    try:
+        active = getattr(candidate, "active", None)
+        occupied = np.asarray(getattr(candidate, "occupied", None), dtype=np.uint8)
+        locked = np.asarray(expected_board, dtype=np.uint8)
+        if active is None or occupied.shape != locked.shape or occupied.ndim != 2:
+            return False
+        observed = {
+            (int(col), int(row))
+            for row, col in zip(*np.where(occupied.astype(bool) & ~locked.astype(bool)))
+        }
+        target_cells = set(active.cells)
+        if not target_cells or not target_cells.issubset(observed):
+            return False
+        extras = observed.difference(target_cells)
+        if not 1 <= len(extras) <= 2:
+            return False
+        previous_cells = {
+            (int(reference.x) + int(dx), int(reference.y) + int(dy))
+            for dx, dy in ROTATIONS[reference.name][reference.rotation]
+            if 0 <= int(reference.x) + int(dx) < WIDTH
+            and 0 <= int(reference.y) + int(dy) < HEIGHT
+        }
+        previous_only = previous_cells.difference(target_cells)
+        return bool(previous_only) and extras == previous_only
+    except Exception:
+        return False
+
+
 def _wait_for_rotation_target(source, config, reference, expected_board,
                               target_rotation: int, max_frames: int = 6,
                               stable_frames: int = 2,
                               max_y_drift: float = 22.0,
-                              require_clean_rotation_frame: bool = False):
-    """Confirm a batched rotation with the least possible capture latency."""
+                              require_clean_rotation_frame: bool = False,
+                              diagnostic_trace: dict | None = None,
+                              diagnostic_context: dict | None = None):
+    """Confirm a W turn from fresh frames while distinguishing exact prior-pose trails."""
     last_matching = None
     last_debug = "нет свежего кадра"
     stable_pose = None
     stable_count = 0
-    for _ in range(max(2, int(max_frames))):
+    expected_arr = np.asarray(expected_board, dtype=np.uint8)
+
+    for frame_index in range(max(2, int(max_frames))):
         frame = grab_frame(source, fresh=True, timeout=0.8)
         # Prefer the orientation we explicitly asked the game to reach.
         # Without this constraint, a partially clipped S/Z/T piece can match
         # both its old and new masks; the generic tracker then favours the old
         # orientation because it is spatially closer to the previous frame.
-        # That caused false "W not accepted" stops even when rotation worked.
         candidate = get_observation(
             frame, config, reference=reference, expected_x=reference.x,
             expected_board=expected_board, expected_rotation=target_rotation,
@@ -969,56 +1009,127 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
             )
             candidate = fallback
             if candidate.active is None:
-                last_debug = f"целевая rot={target_rotation}: {target_debug}; общий трекер: {candidate.debug_message}"
+                last_debug = (
+                    f"целевая rot={target_rotation}: {target_debug}; "
+                    f"общий трекер: {candidate.debug_message}"
+                )
             else:
                 last_debug = candidate.debug_message
         else:
             last_debug = candidate.debug_message
+
+        has_rotation_trail = "очищен след поворота" in candidate.debug_message
+        trail_match = re.search(
+            r"очищен след поворота\s+(\d+)\s+кл\.", candidate.debug_message
+        )
+        trail_cells = int(trail_match.group(1)) if trail_match else 0
+        previous_pose_trail = bool(
+            candidate.active is not None
+            and int(candidate.active.y) < 0
+            and len(candidate.active.cells) in (2, 3)
+            and _rotation_trail_matches_previous_pose(candidate, reference, expected_arr)
+        )
+        if diagnostic_trace is not None:
+            sample = dict(diagnostic_context or {})
+            sample.update({
+                "frame_index": frame_index + 1,
+                "elapsed_ms": None,
+                "recognized": bool(
+                    candidate.active is not None
+                    and candidate.active.name == reference.name
+                ),
+                "requested_rotation": int(target_rotation),
+                "trail_cells": int(trail_cells),
+                "previous_pose_trail_exact": bool(previous_pose_trail),
+                "debug": str(candidate.debug_message)[:300],
+            })
+            if candidate.active is not None:
+                sample.update({
+                    "piece": candidate.active.name,
+                    "x": int(candidate.active.x),
+                    "y": int(candidate.active.y),
+                    "rotation": int(candidate.active.rotation),
+                    "visible_cells": len(candidate.active.cells),
+                })
+            if candidate.locked_board is not None:
+                observed_board = np.asarray(candidate.locked_board, dtype=np.uint8)
+                sample["locked_board_same"] = bool(
+                    observed_board.shape == expected_arr.shape
+                    and np.array_equal(observed_board, expected_arr)
+                )
+            samples = diagnostic_trace.setdefault("samples", [])
+            samples.append(sample)
+            if len(samples) > 160:
+                del samples[:-160]
+            frame_samples = diagnostic_trace.setdefault("_frames", [])
+            trace_frame = frame
+            if frame.ndim == 3 and frame.shape[1] > 640:
+                trace_width = 640
+                trace_height = max(1, int(round(frame.shape[0] * trace_width / frame.shape[1])))
+                trace_frame = cv2.resize(
+                    frame, (trace_width, trace_height), interpolation=cv2.INTER_AREA
+                )
+            metadata = dict(sample)
+            metadata["elapsed_ms"] = 0.0
+            frame_samples.append((metadata, trace_frame.copy()))
+            if len(frame_samples) > 12:
+                del frame_samples[:-12]
+
         if candidate.active is None or candidate.active.name != reference.name:
             stable_pose = None
             stable_count = 0
             continue
+
         last_matching = (frame, candidate)
         if candidate.active.rotation == target_rotation:
-            has_rotation_trail = "очищен след поворота" in candidate.debug_message
-            trail_match = re.search(
-                r"очищен след поворота\s+(\d+)\s+кл\.", candidate.debug_message
-            )
-            trail_cells = int(trail_match.group(1)) if trail_match else 0
-            # A top-clipped piece may leave one old render cell while three
-            # cells of the target pose are visible. Do not accept two-cell
-            # trails: the move-134 diagnostic showed that a 2+2 split can be a
-            # stale intermediate rotation, not a settled target orientation.
-            top_clipped_single_trail = (
-                trail_cells == 1
-                and int(candidate.active.y) < 0
-                and len(candidate.active.cells) == 3
-            )
             if (require_clean_rotation_frame and has_rotation_trail
-                    and not top_clipped_single_trail):
-                # Larger trails still indicate that queued intermediate
-                # rotations may be visible. Do not start A/D until they clear.
+                    and not previous_pose_trail):
+                # Do not accept arbitrary 2+2 decompositions. A clipped target
+                # is accepted only when the residuals are exactly the previous
+                # orientation's visible cells; otherwise wait for a clean frame.
                 stable_pose = None
                 stable_count = 0
                 last_debug = (
-                    f"{candidate.debug_message}; ожидание кадра без следа поворота"
+                    f"{candidate.debug_message}; след не совпал с предыдущей позой, "
+                    "ожидание чистого/геометрически однозначного кадра"
                 )
                 continue
-            pose = (int(candidate.active.x), int(candidate.active.rotation))
+
+            visible_signature = tuple(sorted(candidate.active.cells))
+            if previous_pose_trail:
+                trail_signature = tuple(sorted(
+                    {
+                        (int(col), int(row))
+                        for row, col in zip(
+                            *np.where(
+                                np.asarray(candidate.occupied, dtype=np.uint8).astype(bool)
+                                & ~expected_arr.astype(bool)
+                            )
+                        )
+                    }.difference(set(candidate.active.cells))
+                ))
+            else:
+                trail_signature = ()
+            pose = (
+                int(candidate.active.x), int(candidate.active.y),
+                int(candidate.active.rotation), visible_signature, trail_signature,
+            )
             if pose == stable_pose:
                 stable_count += 1
             else:
                 stable_pose = pose
                 stable_count = 1
+
             required_stable_frames = (
                 max(2, int(stable_frames))
-                if top_clipped_single_trail else max(1, int(stable_frames))
+                if previous_pose_trail else max(1, int(stable_frames))
             )
             if stable_count >= required_stable_frames:
                 return frame, candidate, True, last_debug
         else:
             stable_pose = None
             stable_count = 0
+
     if last_matching is not None:
         frame, candidate = last_matching
         return frame, candidate, False, last_debug
@@ -1027,7 +1138,8 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
 
 def rotate_until_target(controller, source, config, current,
                         target_rotation: int, max_turns: int, expected_board,
-                        urgent: bool = False, high_gravity: bool = False):
+                        urgent: bool = False, high_gravity: bool = False,
+                        diagnostics_path=None, move_number: int | None = None):
     """Rotate with bounded escalating pulses and verify the actual pose.
 
     A/D and W input messages can be dropped by the game when the pulse is too
@@ -1042,15 +1154,32 @@ def rotate_until_target(controller, source, config, current,
     no_progress_retries = 0
     max_no_progress_retries = 1 if high_gravity else 2
     rotations_count = len(ROTATIONS[current.name])
-    # While the piece is still near spawn, batch the required W taps and verify
-    # the final orientation once. The short 35-40 ms pulses are much faster than
-    # waiting for a separate WGC confirmation after every quarter-turn. Once the
-    # piece has fallen two or more rows, serialize turns to avoid stacking delayed
-    # rotations on a piece that may already be near the stack.
+    rotation_trace = {"attempts": [], "samples": [], "_frames": []}
+    round_number = 0
+    # Multi-W PostMessage bursts can leave an ambiguous 2+2 split at the top
+    # of the board. Serialize every multi-turn W sequence, not only late-game
+    # turns, so each verification is anchored to the immediately previous pose.
     serialized_rotation = bool(
         high_gravity and hasattr(controller, "user32") and int(current.y) >= 4
     )
     max_rounds = max(3, rotations_count + max_no_progress_retries + 1)
+
+    def fail_rotation(error: str):
+        if diagnostics_path is not None:
+            _append_movement_trace(
+                diagnostics_path, rotation_trace, "rotation_verification_failed", {
+                    "move_number": int(move_number) if move_number is not None else None,
+                    "piece": current.name,
+                    "current_rotation": int(current.rotation),
+                    "target_rotation": int(target_rotation),
+                    "current_x": int(current.x),
+                    "current_y": int(current.y),
+                    "gravity_rate_mode_high": bool(high_gravity),
+                    "reason": str(error),
+                    "locked_board_rows": _diagnostic_board_rows(expected_board),
+                },
+            )
+        return None, latest_observation, error
 
     for _ in range(max_rounds):
         if current.rotation == target_rotation:
@@ -1058,11 +1187,27 @@ def rotate_until_target(controller, source, config, current,
 
         previous_rotation = current.rotation
         turns_needed = (int(target_rotation) - int(current.rotation)) % rotations_count
+        if hasattr(controller, "user32") and turns_needed > 1:
+            serialized_rotation = True
         turns_to_send = 1 if serialized_rotation else turns_needed
         verification_rotation = (
             (previous_rotation + turns_to_send) % rotations_count
             if serialized_rotation else int(target_rotation)
         )
+
+        round_number += 1
+        rotation_trace["attempts"].append({
+            "attempt": int(round_number),
+            "from_rotation": int(previous_rotation),
+            "target_rotation": int(target_rotation),
+            "verification_rotation": int(verification_rotation),
+            "turns_needed": int(turns_needed),
+            "turns_sent": int(turns_to_send),
+            "start_x": int(current.x),
+            "start_y": int(current.y),
+            "high_gravity": bool(high_gravity),
+            "retry_number": int(no_progress_retries),
+        })
 
         if no_progress_retries == 0:
             if serialized_rotation:
@@ -1118,6 +1263,16 @@ def rotate_until_target(controller, source, config, current,
             ),
             max_y_drift=22.0,
             require_clean_rotation_frame=rotation_requires_clean_frame,
+            diagnostic_trace=rotation_trace,
+            diagnostic_context={
+                "turn": int(move_number) if move_number is not None else None,
+                "attempt": int(round_number),
+                "phase": "primary",
+                "piece": current.name,
+                "start_x": int(current.x),
+                "start_y": int(current.y),
+                "from_rotation": int(previous_rotation),
+            },
         )
         if confirmed and checked is not None and checked.active is not None:
             current = checked.active
@@ -1134,12 +1289,14 @@ def rotate_until_target(controller, source, config, current,
                 continue
 
         if checked is None or checked.active is None or checked.active.name != current.name:
-            return None, checked, f"после W не подтверждена фигура над закреплённым полем ({detail})"
+            return fail_rotation(
+                f"после W не подтверждена фигура над закреплённым полем ({detail})"
+            )
 
         current = checked.active
         latest_observation = checked
         if current.rotation == target_rotation:
-            return None, latest_observation, (
+            return fail_rotation(
                 f"ориентация {target_rotation} обнаружена, но не подтверждена устойчивыми кадрами; "
                 f"сброс запрещён ({detail})"
             )
@@ -1153,6 +1310,17 @@ def rotate_until_target(controller, source, config, current,
             late_frame, late_checked, late_confirmed, late_detail = _wait_for_rotation_target(
                 source, config, current, expected_board, verification_rotation,
                 max_frames=lag_frames, stable_frames=1, max_y_drift=22.0,
+                require_clean_rotation_frame=hasattr(controller, "user32"),
+                diagnostic_trace=rotation_trace,
+                diagnostic_context={
+                    "turn": int(move_number) if move_number is not None else None,
+                    "attempt": int(round_number),
+                    "phase": "late_passive",
+                    "piece": current.name,
+                    "start_x": int(current.x),
+                    "start_y": int(current.y),
+                    "from_rotation": int(previous_rotation),
+                },
             )
             if late_confirmed and late_checked is not None and late_checked.active is not None:
                 current = late_checked.active
@@ -1173,7 +1341,7 @@ def rotate_until_target(controller, source, config, current,
                 current = late_checked.active
                 latest_observation = late_checked
                 if current.rotation == target_rotation:
-                    return None, latest_observation, (
+                    return fail_rotation(
                         f"ориентация {target_rotation} появилась после задержки, "
                         f"но не удержалась на проверочном кадре ({late_detail})"
                     )
@@ -1185,7 +1353,7 @@ def rotate_until_target(controller, source, config, current,
 
             no_progress_retries += 1
             if no_progress_retries > max_no_progress_retries:
-                return None, latest_observation, (
+                return fail_rotation(
                     "W не изменил ориентацию после трёх попыток с возрастающей выдержкой; "
                     f"клавиша не принята ({detail}; дополнительное ожидание: {late_detail})"
                 )
@@ -1195,7 +1363,7 @@ def rotate_until_target(controller, source, config, current,
             # high-gravity mode will issue only one new W after this check.
             no_progress_retries = 0
 
-    return None, latest_observation, (
+    return fail_rotation(
         f"не удалось получить ориентацию {target_rotation}; "
         f"после пакетных нажатий сейчас {current.rotation}"
     )
@@ -2730,7 +2898,9 @@ def main() -> None:
                         controller, capture, config, current, move.rotation,
                         rotations_count, obs.locked_board,
                         urgent=_urgent_control_mode(current, gravity_rate_estimate),
-                        high_gravity=_high_gravity_mode(current, gravity_rate_estimate)
+                        high_gravity=_high_gravity_mode(current, gravity_rate_estimate),
+                        diagnostics_path=diagnostics_path,
+                        move_number=moves_done + 1,
                     )
                     rotation_elapsed = max(0.001, time.monotonic() - rotation_start)
                     rotation_drift = max(0, current.y - rotation_start_y) if current is not None else 0
