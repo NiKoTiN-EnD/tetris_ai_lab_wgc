@@ -928,19 +928,17 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
                 r"очищен след поворота\s+(\d+)\s+кл\.", candidate.debug_message
             )
             trail_cells = int(trail_match.group(1)) if trail_match else 0
-            # A piece can legitimately be clipped by the top edge at spawn.
-            # In that case the delta tracker may leave one old render cell as a
-            # rotation trail even though the target pose and locked board are
-            # otherwise exact. Accept only this narrow case, and still require
-            # two consecutive fresh frames with the same target pose.
-            top_clipped_rotation_trail = (
-                int(candidate.active.y) < 0
-                and 2 <= len(candidate.active.cells) <= 3
-                and 1 <= trail_cells <= 2
-                and len(candidate.active.cells) + trail_cells == 4
+            # A top-clipped piece may leave one old render cell while three
+            # cells of the target pose are visible. Do not accept two-cell
+            # trails: the move-134 diagnostic showed that a 2+2 split can be a
+            # stale intermediate rotation, not a settled target orientation.
+            top_clipped_single_trail = (
+                trail_cells == 1
+                and int(candidate.active.y) < 0
+                and len(candidate.active.cells) == 3
             )
             if (require_clean_rotation_frame and has_rotation_trail
-                    and not top_clipped_rotation_trail):
+                    and not top_clipped_single_trail):
                 # Larger trails still indicate that queued intermediate
                 # rotations may be visible. Do not start A/D until they clear.
                 stable_pose = None
@@ -957,7 +955,7 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
                 stable_count = 1
             required_stable_frames = (
                 max(2, int(stable_frames))
-                if top_clipped_rotation_trail else max(1, int(stable_frames))
+                if top_clipped_single_trail else max(1, int(stable_frames))
             )
             if stable_count >= required_stable_frames:
                 return frame, candidate, True, last_debug
@@ -1042,20 +1040,27 @@ def rotate_until_target(controller, source, config, current,
         # Require two consecutive target-orientation frames before horizontal
         # movement starts; a single-W step remains on the low-latency path.
         batch_needs_settle = turns_to_send > 1
+        # PostMessage frames can briefly retain the previous render mask even
+        # after the target orientation is detected. Require that trail to clear
+        # before any A/D, for both single-W and multi-W turns.
+        rotation_requires_clean_frame = bool(
+            batch_needs_settle or hasattr(controller, "user32")
+        )
         frame, checked, confirmed, detail = _wait_for_rotation_target(
             source, config, current, expected_board, verification_rotation,
             max_frames=(
-                4 if batch_needs_settle and (urgent or current.y >= 2)
+                8 if rotation_requires_clean_frame and (urgent or current.y >= 2)
+                else 6 if rotation_requires_clean_frame
                 else 3 if (urgent or current.y >= 2)
                 else 6
             ),
             stable_frames=(
-                2 if batch_needs_settle or hasattr(controller, "user32")
+                2 if rotation_requires_clean_frame
                 else 1 if (urgent or current.y >= 2)
                 else 2
             ),
             max_y_drift=22.0,
-            require_clean_rotation_frame=batch_needs_settle,
+            require_clean_rotation_frame=rotation_requires_clean_frame,
         )
         if confirmed and checked is not None and checked.active is not None:
             current = checked.active
