@@ -924,10 +924,24 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
         last_matching = (frame, candidate)
         if candidate.active.rotation == target_rotation:
             has_rotation_trail = "очищен след поворота" in candidate.debug_message
-            if require_clean_rotation_frame and has_rotation_trail:
-                # The target pose is visible, but WGC still contains stale
-                # intermediate masks from the rotation burst. Do not start A/D
-                # until a fresh frame shows the final pose without that trail.
+            trail_match = re.search(
+                r"очищен след поворота\\s+(\\d+)\\s+кл\\.", candidate.debug_message
+            )
+            trail_cells = int(trail_match.group(1)) if trail_match else 0
+            # A piece can legitimately be clipped by the top edge at spawn.
+            # In that case the delta tracker may leave one old render cell as a
+            # rotation trail even though the target pose and locked board are
+            # otherwise exact. Accept only this narrow case, and still require
+            # two consecutive fresh frames with the same target pose.
+            top_clipped_single_trail = (
+                trail_cells == 1
+                and int(candidate.active.y) < 0
+                and len(candidate.active.cells) == 3
+            )
+            if (require_clean_rotation_frame and has_rotation_trail
+                    and not top_clipped_single_trail):
+                # Larger trails still indicate that queued intermediate
+                # rotations may be visible. Do not start A/D until they clear.
                 stable_pose = None
                 stable_count = 0
                 last_debug = (
@@ -940,7 +954,11 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
             else:
                 stable_pose = pose
                 stable_count = 1
-            if stable_count >= max(1, int(stable_frames)):
+            required_stable_frames = (
+                max(2, int(stable_frames))
+                if top_clipped_single_trail else max(1, int(stable_frames))
+            )
+            if stable_count >= required_stable_frames:
                 return frame, candidate, True, last_debug
         else:
             stable_pose = None
@@ -1031,7 +1049,7 @@ def rotate_until_target(controller, source, config, current,
                 else 6
             ),
             stable_frames=(
-                2 if batch_needs_settle
+                2 if batch_needs_settle or hasattr(controller, "user32")
                 else 1 if (urgent or current.y >= 2)
                 else 2
             ),
@@ -2821,7 +2839,7 @@ def main() -> None:
                             out_frame, out_obs, out_error = wait_for_stable_active_pose(
                                 capture, config, current, current.name,
                                 working_locked_board, current.x,
-                                stable_frames=1 if high_gravity_mode else 2,
+                                stable_frames=2,
                                 max_frames=confirm_frames,
                                 max_y_drift=22.0,
                                 previous_x=current.x,
