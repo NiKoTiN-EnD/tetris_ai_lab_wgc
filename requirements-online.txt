@@ -1,6 +1,0 @@
-numpy>=1.26
-opencv-python>=4.10
-mss>=10.0
-pyautogui>=0.9.54
-pygetwindow>=0.0.9; platform_system == "Windows"
-wgcapture>=0.1.2; platform_system == "Windows"
