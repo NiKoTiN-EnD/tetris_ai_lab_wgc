@@ -71,6 +71,59 @@ def _diagnostic_board_rows(board) -> list[str] | None:
         return None
 
 
+def _diagnose_placement_fit(locked_board, piece: str, observed_board,
+                             start_y: int, planned_x: int,
+                             planned_rotation: int) -> dict:
+    """Compare the observed locked board with every legal drop of this piece.
+
+    This runs only after a board mismatch, so the extra simulation cost does
+    not affect successful turns. An exact alternate fit can reveal a shifted
+    X/rotation; no exact fit points to line-clear timing or board vision.
+    """
+    try:
+        before = np.asarray(locked_board, dtype=np.uint8)
+        observed = np.asarray(observed_board, dtype=np.uint8)
+        if piece not in ROTATIONS or before.shape != observed.shape:
+            return {"error": "invalid piece or board dimensions"}
+        fits = []
+        for rotation, shape in enumerate(ROTATIONS[piece]):
+            shape_width = max(dx for dx, _ in shape) + 1
+            for x in range(WIDTH - shape_width + 1):
+                outcome = drop_and_lock(
+                    before.tolist(), piece, x, rotation, start_y=int(start_y)
+                )
+                if outcome is None:
+                    continue
+                candidate_board, lines, distance = outcome
+                mismatch = int(np.count_nonzero(
+                    np.asarray(candidate_board, dtype=np.uint8) != observed
+                ))
+                fits.append({
+                    "x": int(x),
+                    "rotation": int(rotation),
+                    "mismatch_cells": mismatch,
+                    "drop_distance": int(distance),
+                    "lines": int(lines),
+                    "is_planned_pose": (
+                        int(x) == int(planned_x)
+                        and int(rotation) == int(planned_rotation)
+                    ),
+                })
+        fits.sort(key=lambda item: (
+            item["mismatch_cells"],
+            not item["is_planned_pose"],
+            abs(item["x"] - int(planned_x)),
+            item["rotation"],
+        ))
+        return {
+            "minimum_mismatch": fits[0]["mismatch_cells"] if fits else None,
+            "exact_matches": [item for item in fits if item["mismatch_cells"] == 0][:8],
+            "closest_matches": fits[:5],
+        }
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def _ocr_terminal_text(image: np.ndarray) -> str:
     """Best-effort OCR used only while waiting for an end/new-record screen."""
     try:
@@ -566,7 +619,8 @@ def _track_active_from_locked_board(occupied: np.ndarray, colors: np.ndarray,
                                     reference: ActivePiece, expected_board,
                                     expected_x: int | None = None,
                                     expected_rotation: int | None = None,
-                                    max_y_drift: float = 15.0):
+                                    max_y_drift: float = 15.0,
+                                    rotation_history: ActivePiece | None = None):
     """Track the active piece as an occupancy delta over the locked board.
 
     During a fast W rotation some clients briefly render both the old and new
@@ -606,36 +660,52 @@ def _track_active_from_locked_board(occupied: np.ndarray, colors: np.ndarray,
             f"ожидались 2-4 клетки ({limit_note})"
         ), set()
 
-    old_pose_cells = {
-        (reference.x + dx, reference.y + dy)
-        for dx, dy in ROTATIONS[reference.name][reference.rotation]
-        if 0 <= reference.x + dx < WIDTH and 0 <= reference.y + dy < HEIGHT
-    }
     anchor_x = reference.x if expected_x is None else int(expected_x)
     ref_cx, ref_cy = _piece_center(
         reference.name, reference.rotation, anchor_x, reference.y
     )
 
-    # Build a narrow mask of cells that could belong to the same tetromino's
-    # intermediate rotation frames. Normalized rotation masks can shift their
-    # integer anchor by half a cell around the game pivot; allow only anchors
-    # whose piece centre remains close to the observed reference centre.
-    # This is not a general "ignore extra pixels" rule: every extra cell must
-    # fit one of these masks, and removing active + trace cells must reproduce
-    # the locked board exactly.
-    rotation_sweep_cells = set(old_pose_cells)
-    rotation_sweep_masks = [set(old_pose_cells)] if len(old_pose_cells) >= 2 else []
-    if expected_rotation is not None:
+    # The current reference follows the latest active pose. After a successful
+    # W burst, also retain the pre-rotation pose while the first A/D batch is
+    # being verified: WGC may still show a one- or two-cell ghost at the old
+    # coordinates even though the new orientation is already stable.
+    rotation_origins = [(reference, anchor_x, int(reference.y))]
+    if rotation_history is not None and rotation_history.name == reference.name:
+        history_pose = (
+            int(rotation_history.x), int(rotation_history.y),
+            int(rotation_history.rotation),
+        )
+        current_pose = (int(reference.x), int(reference.y), int(reference.rotation))
+        if history_pose != current_pose:
+            rotation_origins.append((
+                rotation_history, int(rotation_history.x), int(rotation_history.y)
+            ))
+
+    rotation_sweep_cells: set[tuple[int, int]] = set()
+    rotation_sweep_masks: list[set[tuple[int, int]]] = []
+    for origin, origin_x, origin_y in rotation_origins:
+        origin_cells = {
+            (origin_x + dx, origin_y + dy)
+            for dx, dy in ROTATIONS[reference.name][origin.rotation]
+            if 0 <= origin_x + dx < WIDTH and 0 <= origin_y + dy < HEIGHT
+        }
+        rotation_sweep_cells.update(origin_cells)
+        if len(origin_cells) >= 2:
+            rotation_sweep_masks.append(set(origin_cells))
+
+        if expected_rotation is None:
+            continue
+
+        origin_cx, origin_cy = _piece_center(
+            reference.name, origin.rotation, origin_x, origin_y
+        )
         for sweep_rotation, sweep_shape in enumerate(ROTATIONS[reference.name]):
             shape_cx = float(np.mean([dx for dx, _ in sweep_shape]))
             shape_cy = float(np.mean([dy for _, dy in sweep_shape]))
-            ideal_x = ref_cx - shape_cx
-            ideal_y = ref_cy - shape_cy
-            # Gravity keeps moving the piece while queued W messages and
-            # fresh WGC frames are being processed. A stale intermediate mask
-            # can therefore be several rows below the original reference pose.
-            # Sweep down the bounded fall corridor, but keep the horizontal
-            # pivot tightly anchored and cap the number of ghost cells below.
+            ideal_x = origin_cx - shape_cx
+            ideal_y = origin_cy - shape_cy
+            # Gravity advances during key delivery and frame capture. Build a
+            # narrow downward corridor around each retained rotation origin.
             sweep_y_min = int(np.floor(ideal_y - 2.5)) - 1
             sweep_y_max = int(np.ceil(ideal_y + float(max_y_drift))) + 1
             for sweep_x in range(int(np.floor(ideal_x)) - 1,
@@ -644,8 +714,8 @@ def _track_active_from_locked_board(occupied: np.ndarray, colors: np.ndarray,
                     sweep_cx, sweep_cy = _piece_center(
                         reference.name, sweep_rotation, sweep_x, sweep_y
                     )
-                    vertical_drift = sweep_cy - ref_cy
-                    if (abs(sweep_cx - ref_cx) > 0.75
+                    vertical_drift = sweep_cy - origin_cy
+                    if (abs(sweep_cx - origin_cx) > 0.75
                             or vertical_drift < -2.5
                             or vertical_drift > float(max_y_drift)):
                         continue
@@ -740,7 +810,8 @@ def _track_active_from_locked_board(occupied: np.ndarray, colors: np.ndarray,
 def get_observation(frame: np.ndarray, config: dict, reference=None,
                     expected_x: int | None = None, expected_board=None,
                     expected_rotation: int | None = None,
-                    max_y_drift: float = 15.0) -> BoardObservation:
+                    max_y_drift: float = 15.0,
+                    rotation_history: ActivePiece | None = None) -> BoardObservation:
     obs = observe_frame(
         frame, config["board_roi"], config.get("preview_roi"),
         reference=reference, expected_x=expected_x
@@ -760,7 +831,7 @@ def get_observation(frame: np.ndarray, config: dict, reference=None,
         active, message, rotation_ghosts = _track_active_from_locked_board(
             obs.occupied, obs.colors, reference, expected_board,
             expected_x=expected_x, expected_rotation=expected_rotation,
-            max_y_drift=max_y_drift,
+            max_y_drift=max_y_drift, rotation_history=rotation_history,
         )
 
         if active is None and component_active is not None and component_locked is not None:
@@ -925,15 +996,14 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
         if candidate.active.rotation == target_rotation:
             has_rotation_trail = "очищен след поворота" in candidate.debug_message
             if require_clean_rotation_frame and has_rotation_trail:
-                # The target pose is visible, but WGC still contains stale
-                # intermediate masks from the rotation burst. Do not start A/D
-                # until a fresh frame shows the final pose without that trail.
-                stable_pose = None
-                stable_count = 0
+                # The extra cells already passed the swept-mask geometry test,
+                # and removing target + trail reproduced the locked board
+                # byte-for-byte. Keep counting stable target poses; the
+                # pre-rotation mask is carried into the first A/D verification.
                 last_debug = (
-                    f"{candidate.debug_message}; ожидание кадра без следа поворота"
+                    f"{candidate.debug_message}; остаточный след геометрически "
+                    "подтверждён и будет учтён при первом A/D"
                 )
-                continue
             pose = (int(candidate.active.x), int(candidate.active.rotation))
             if pose == stable_pose:
                 stable_count += 1
@@ -1018,10 +1088,9 @@ def rotate_until_target(controller, source, config, current,
             )
             final_tap("w")
 
-        # A multi-W batch can pass through the requested orientation before
-        # the final queued key has been fully reflected by the WGC frame stream.
-        # Require two consecutive target-orientation frames before horizontal
-        # movement starts; a single-W step remains on the low-latency path.
+        # A multi-W batch can leave intermediate render masks in WGC.
+        # Require two consecutive target-orientation frames; geometrically
+        # verified residual masks are carried into the first A/D confirmation.
         batch_needs_settle = turns_to_send > 1
         frame, checked, confirmed, detail = _wait_for_rotation_target(
             source, config, current, expected_board, verification_rotation,
@@ -1416,7 +1485,8 @@ def wait_for_stable_active_pose(source, config, reference, expected_name: str,
                                 previous_x: int | None = None,
                                 no_progress_grace_seconds: float = 0.045,
                                 min_settle_seconds: float = 0.0,
-                                motion_direction: int | None = None):
+                                motion_direction: int | None = None,
+                                rotation_history: ActivePiece | None = None):
     """Track each fresh frame from the last observed pose, never from a stale anchor.
 
     The previous implementation reused the first reference pose for every WGC
@@ -1451,7 +1521,8 @@ def wait_for_stable_active_pose(source, config, reference, expected_name: str,
         obs = get_observation(
             frame, config, reference=tracking_reference,
             expected_x=last_tracked_x, expected_board=expected_arr,
-            expected_rotation=reference.rotation, max_y_drift=max_y_drift
+            expected_rotation=reference.rotation, max_y_drift=max_y_drift,
+            rotation_history=rotation_history
         )
         last_frame, last_obs = frame, obs
 
@@ -2594,7 +2665,9 @@ def main() -> None:
                                         f"y={current.y}; после поворота ожидается целевая x={move.x}."
                                     )
 
+                rotation_history = None
                 if current.rotation != move.rotation:
+                    rotation_history = current
                     print("  Поворачиваю W пакетно с последующей проверкой ориентации")
                     rotation_start = time.monotonic()
                     rotation_start_y = current.y
@@ -2828,6 +2901,7 @@ def main() -> None:
                                 no_progress_grace_seconds=adaptive_grace,
                                 min_settle_seconds=adaptive_settle,
                                 motion_direction=motion_direction,
+                                rotation_history=rotation_history,
                             )
                             no_horizontal_progress = (
                                 out_obs is not None and out_obs.active is not None
@@ -2874,6 +2948,7 @@ def main() -> None:
                                     no_progress_grace_seconds=late_no_progress_grace,
                                     min_settle_seconds=late_min_settle,
                                     motion_direction=motion_direction,
+                                    rotation_history=rotation_history,
                                 )
                                 if late_error is None:
                                     out_frame, out_obs, out_error = late_frame, late_obs, None
@@ -2895,6 +2970,7 @@ def main() -> None:
                                 no_progress_grace_seconds=0.20,
                                 min_settle_seconds=0.075,
                                 motion_direction=1 if delta > 0 else -1,
+                                rotation_history=rotation_history,
                             )
                             if (out_error is not None and out_obs is not None
                                     and out_obs.active is not None and out_obs.locked_board is not None):
@@ -2908,6 +2984,7 @@ def main() -> None:
                                     no_progress_grace_seconds=0.08,
                                     min_settle_seconds=0.035,
                                     motion_direction=1 if delta > 0 else -1,
+                                    rotation_history=rotation_history,
                                 )
                                 if out_error_2 is None:
                                     out_frame, out_obs, out_error = out_frame_2, out_obs_2, None
@@ -3174,6 +3251,7 @@ def main() -> None:
                                             no_progress_grace_seconds=0.0,
                                             min_settle_seconds=0.012,
                                             motion_direction=None,
+                                            rotation_history=rotation_history,
                                         )
                                     )
                                     verified_active = (
@@ -3489,7 +3567,29 @@ def main() -> None:
                                 "planned_x": int(move.x),
                                 "predicted_drop_distance": int(expected_drop),
                                 "predicted_lines": int(expected_lines),
+                                "predicted_landing_y": int(final_obs.active.y + expected_drop),
                             },
+                            "pre_drop_locked_board_rows": _diagnostic_board_rows(working_locked_board),
+                            "pre_drop_active_cells": [
+                                {"x": int(col), "y": int(row)}
+                                for col, row in final_obs.active.cells
+                            ],
+                            "predicted_landing_cells": [
+                                {
+                                    "x": int(move.x + dx),
+                                    "y": int(final_obs.active.y + expected_drop + dy),
+                                }
+                                for dx, dy in ROTATIONS[final_obs.active.name][move.rotation]
+                                if 0 <= final_obs.active.y + expected_drop + dy < HEIGHT
+                            ],
+                            "placement_fit": _diagnose_placement_fit(
+                                working_locked_board,
+                                final_obs.active.name,
+                                observed_locked,
+                                int(final_obs.active.y),
+                                int(move.x),
+                                int(move.rotation),
+                            ),
                             "spawn_debug": new_obs.debug_message,
                         }
                     )
