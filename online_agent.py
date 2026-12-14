@@ -925,7 +925,7 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
         if candidate.active.rotation == target_rotation:
             has_rotation_trail = "очищен след поворота" in candidate.debug_message
             trail_match = re.search(
-                r"очищен след поворота\\s+(\\d+)\\s+кл\\.", candidate.debug_message
+                r"очищен след поворота\s+(\d+)\s+кл\.", candidate.debug_message
             )
             trail_cells = int(trail_match.group(1)) if trail_match else 0
             # A piece can legitimately be clipped by the top edge at spawn.
