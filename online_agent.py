@@ -2912,7 +2912,7 @@ def main() -> None:
                                     )
 
                 if current.rotation != move.rotation:
-                    print("  Поворачиваю W пакетно с последующей проверкой ориентации")
+                    print("  Поворачиваю W с отдельной проверкой каждого шага")
                     rotation_start = time.monotonic()
                     rotation_start_y = current.y
                     current, rotated_obs, rotate_error = rotate_until_target(
