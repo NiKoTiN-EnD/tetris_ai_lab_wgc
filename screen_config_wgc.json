@@ -1,0 +1,39 @@
+{
+  "capture_backend": "wgc",
+  "capture_window_title": "Cristalix",
+  "capture_frame_size": [
+    1920,
+    1080
+  ],
+  "roi_coordinates": "window_frame",
+  "board_roi": [
+    698,
+    250,
+    323,
+    643
+  ],
+  "preview_roi": [
+    1038,
+    252,
+    183,
+    143
+  ],
+  "score_roi": [
+    1047,
+    437,
+    167,
+    27
+  ],
+  "lines_roi": [
+    1046,
+    620,
+    167,
+    21
+  ],
+  "board_cols": 10,
+  "board_rows": 20,
+  "key_hold_seconds": 0.055,
+  "key_gap_seconds": 0.12,
+  "spawn_wait_seconds": 2.5,
+  "score_model_path": "score_model.json"
+}

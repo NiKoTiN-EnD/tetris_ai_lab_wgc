@@ -1,0 +1,6 @@
+{
+  "drop_points_per_cell": 2.0,
+  "drop_samples": 0,
+  "line_clear_points": [0, 100, 300, 500, 800],
+  "line_samples": [0, 0, 0, 0, 0]
+}
