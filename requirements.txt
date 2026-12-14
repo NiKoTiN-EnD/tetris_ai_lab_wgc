@@ -1,4 +1,0 @@
-numpy>=1.26
-# Only needed for the optional reinforcement-learning experiment:
-gymnasium>=1.2
-stable-baselines3>=2.7
