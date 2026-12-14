@@ -3092,7 +3092,6 @@ def main() -> None:
 
                         capture_elapsed = max(0.005, time.monotonic() - capture_started)
                         capture_sample = min(0.450, capture_elapsed)
-                        capture_latency_before = capture_latency_estimate
                         capture_latency_estimate = max(
                             0.008, min(0.450, 0.65 * capture_latency_estimate + 0.35 * capture_sample)
                         )
@@ -3329,13 +3328,22 @@ def main() -> None:
                             no_progress_attempts = 0
 
                     if movement_failed:
+                        _append_movement_trace(
+                            diagnostics_path, movement_trace, "horizontal_move_sync_lost", {
+                                "move_number": int(moves_done + 1),
+                                "reason": "не удалось подтвердить A/D по активной фигуре или неизменному полю",
+                                "piece": current.name,
+                                "actual_x": int(current.x),
+                                "intended_x": int(initial_target_x),
+                                "y": int(current.y),
+                                "gravity_rate_cells_per_second": round(float(gravity_rate_estimate), 4),
+                                "locked_board_rows": _diagnostic_board_rows(working_locked_board),
+                            },
+                        )
                         # At very high levels the piece can touch/lock on the stack
                         # while a long A/D batch is being confirmed. A failed
-                        # delta-track (for example 8 visible cells for a 4-cell T)
-                        # must not be "repaired" with blind inputs. First try to
-                        # reacquire the same still-falling piece from an unanchored
-                        # component observation; if it has already locked, wait for
-                        # the next verified spawn and rebase to the actual board.
+                        # delta-track must not be "repaired" with blind inputs.
+                        # First reacquire the same falling piece or the next spawn.
                         if args.continuous and execute and hasattr(controller, "user32"):
                             print(
                                 "  Потерян трекинг после A/D; восстанавливаю фактическую "
