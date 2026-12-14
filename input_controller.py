@@ -361,6 +361,21 @@ class WindowMessageInputController:
         for _ in range(abs(delta)):
             self._tap_with_timing(key, hold, gap)
 
+    def move_horizontal_final_retry(self, delta: int) -> None:
+        """Send one deliberately longer pulse after two verified no-progress attempts."""
+        delta = int(delta)
+        if delta == 0:
+            return
+        if abs(delta) != 1:
+            raise ValueError("Финальная восстановительная коррекция должна быть ровно на одну клетку")
+        key = "d" if delta > 0 else "a"
+        # This is a last bounded probe, not the normal fast path. 50 ms is long
+        # enough to survive a delayed client input tick but remains below the
+        # game's usual key-repeat delay. It is called only with ample drop time.
+        hold = min(max(self.move_hold_seconds, 0.050), 0.055)
+        gap = min(max(self.move_gap_seconds, 0.010), 0.014)
+        self._tap_with_timing(key, hold, gap)
+
     def rotate(self, count: int, key: str = "w") -> None:
         for _ in range(int(count)):
             self.tap(key)
