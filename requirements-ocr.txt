@@ -1,2 +1,0 @@
--r requirements-online.txt
-pytesseract>=0.3.13
