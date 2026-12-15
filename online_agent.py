@@ -1014,7 +1014,11 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
                 int(candidate.active.y) < 0
                 and 2 <= len(candidate.active.cells) <= 3
                 and 1 <= trail_cells <= 2
-                and len(candidate.active.cells) + trail_cells == 4
+                # Some top-clipped J/L/T poses expose only two active cells;
+                # a single stale render cell then makes 2 + 1 = 3, not four.
+                # The tracker has already constrained the trail to the same
+                # piece's swept rotation corridor and verified the locked board.
+                and 3 <= len(candidate.active.cells) + trail_cells <= 4
             )
             if (require_clean_rotation_frame and has_rotation_trail
                     and not top_clipped_rotation_trail):
