@@ -2289,10 +2289,10 @@ def main() -> None:
                     pre_rotation_adjustment = expected_after_turn_x - int(move.x)
 
                     pre_high_gravity = _high_gravity_mode(current, gravity_rate_estimate)
-                    # This pre-position path deliberately uses move_horizontal_fast
-                    # (22-24 ms), not the slower turbo batch, so model that exact pulse.
+                    # Use the same high-gravity pulse profile as the actual
+                    # pre-position input; otherwise its reserve is under-counted.
                     pre_step_seconds = _horizontal_step_seconds(
-                        controller, True, high_gravity=False
+                        controller, True, high_gravity=pre_high_gravity
                     )
                     pre_step_budget = _horizontal_step_budget(
                         obs.locked_board, current, gravity_rate_estimate,
