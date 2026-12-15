@@ -1001,33 +1001,17 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
         last_matching = (frame, candidate)
         if candidate.active.rotation == target_rotation:
             has_rotation_trail = "очищен след поворота" in candidate.debug_message
-            trail_match = re.search(
-                r"очищен след поворота\s+(\d+)\s+кл\.", candidate.debug_message
-            )
-            trail_cells = int(trail_match.group(1)) if trail_match else 0
-            # A piece can legitimately be clipped by the top edge at spawn.
-            # In that case the delta tracker may leave one old render cell as a
-            # rotation trail even though the target pose and locked board are
-            # otherwise exact. Accept only this narrow case, and still require
-            # two consecutive fresh frames with the same target pose.
-            top_clipped_rotation_trail = (
-                int(candidate.active.y) < 0
-                and 2 <= len(candidate.active.cells) <= 3
-                and 1 <= trail_cells <= 2
-                # Some top-clipped J/L/T poses expose only two active cells;
-                # a single stale render cell then makes 2 + 1 = 3, not four.
-                # The tracker has already constrained the trail to the same
-                # piece's swept rotation corridor and verified the locked board.
-                and 3 <= len(candidate.active.cells) + trail_cells <= 4
-            )
-            if (require_clean_rotation_frame and has_rotation_trail
-                    and not top_clipped_rotation_trail):
-                # Larger trails still indicate that queued intermediate
-                # rotations may be visible. Do not start A/D until they clear.
+            full_pose_visible = len(candidate.active.cells) == 4
+            # A top-clipped pose may be geometrically plausible while still
+            # being ambiguous with an intermediate W-render frame. Never start
+            # A/D or hard-drop from a partial/trailing rotation frame: wait until
+            # all four cells of the requested orientation are visible cleanly.
+            if (require_clean_rotation_frame
+                    and (has_rotation_trail or not full_pose_visible)):
                 stable_pose = None
                 stable_count = 0
                 last_debug = (
-                    f"{candidate.debug_message}; ожидание кадра без следа поворота"
+                    f"{candidate.debug_message}; ожидание чистой фигуры 4/4 без следа поворота"
                 )
                 continue
             pose = (int(candidate.active.x), int(candidate.active.rotation))
@@ -1038,7 +1022,7 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
                 stable_count = 1
             required_stable_frames = (
                 max(2, int(stable_frames))
-                if top_clipped_rotation_trail else max(1, int(stable_frames))
+                if require_clean_rotation_frame else max(1, int(stable_frames))
             )
             if stable_count >= required_stable_frames:
                 return frame, candidate, True, last_debug
@@ -1118,25 +1102,29 @@ def rotate_until_target(controller, source, config, current,
             )
             final_tap("w")
 
-        # A multi-W batch can pass through the requested orientation before
-        # the final queued key has been fully reflected by the WGC frame stream.
-        # Require two consecutive target-orientation frames before horizontal
-        # movement starts; a single-W step remains on the low-latency path.
+        # WGC can expose a clipped or stale intermediate render pose after any
+        # W tap, not only after a multi-turn burst. For PostMessage, require a
+        # clean 4/4 target pose before allowing horizontal movement.
         batch_needs_settle = turns_to_send > 1
+        strict_rotation_confirmation = bool(
+            batch_needs_settle or hasattr(controller, "user32")
+        )
         frame, checked, confirmed, detail = _wait_for_rotation_target(
             source, config, current, expected_board, verification_rotation,
             max_frames=(
-                4 if batch_needs_settle and (urgent or current.y >= 2)
+                10 if hasattr(controller, "user32") and high_gravity
+                else 8 if hasattr(controller, "user32")
+                else 4 if batch_needs_settle and (urgent or current.y >= 2)
                 else 3 if (urgent or current.y >= 2)
                 else 6
             ),
             stable_frames=(
-                2 if batch_needs_settle or hasattr(controller, "user32")
+                2 if strict_rotation_confirmation or hasattr(controller, "user32")
                 else 1 if (urgent or current.y >= 2)
                 else 2
             ),
             max_y_drift=22.0,
-            require_clean_rotation_frame=batch_needs_settle,
+            require_clean_rotation_frame=strict_rotation_confirmation,
         )
         if confirmed and checked is not None and checked.active is not None:
             current = checked.active
@@ -1168,10 +1156,12 @@ def rotate_until_target(controller, source, config, current,
             # the short confirmation window. Give that already-sent input one
             # more passive observation window before posting another W; this
             # avoids stacking delayed rotations and accidentally over-rotating.
-            lag_frames = (3 if high_gravity else 8) if hasattr(controller, "user32") else 8
+            lag_frames = (10 if high_gravity else 8) if hasattr(controller, "user32") else 8
             late_frame, late_checked, late_confirmed, late_detail = _wait_for_rotation_target(
                 source, config, current, expected_board, verification_rotation,
-                max_frames=lag_frames, stable_frames=1, max_y_drift=22.0,
+                max_frames=lag_frames, stable_frames=2 if hasattr(controller, "user32") else 1,
+                max_y_drift=22.0,
+                require_clean_rotation_frame=bool(hasattr(controller, "user32")),
             )
             if late_confirmed and late_checked is not None and late_checked.active is not None:
                 current = late_checked.active
@@ -3401,7 +3391,7 @@ def main() -> None:
                             )
                             recovery_started = time.monotonic()
                             reacquired = wait_for_active_piece(
-                                capture, config, timeout=0.45
+                                capture, config, timeout=1.8
                             )
                             if reacquired is not None:
                                 reacquired_frame, reacquired_obs = reacquired
@@ -3410,7 +3400,6 @@ def main() -> None:
                                 same_falling_piece = False
                                 if (candidate is not None and candidate_board is not None
                                         and candidate.name == current.name
-                                        and candidate.rotation == current.rotation
                                         and len(candidate.cells) == 4
                                         and int(candidate.y) > int(current.y)):
                                     observed_candidate_board = np.asarray(
@@ -3462,7 +3451,7 @@ def main() -> None:
                                     )
                                     if (verify_error is None and verified_active is not None
                                             and verified_active.name == current.name
-                                            and verified_active.rotation == current.rotation
+                                            and verified_active.rotation == candidate.rotation
                                             and int(verified_active.y) > int(candidate.y)
                                             and verified_board is not None
                                             and np.array_equal(
