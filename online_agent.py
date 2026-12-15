@@ -933,14 +933,14 @@ def get_observation(frame: np.ndarray, config: dict, reference=None,
     return obs
 
 
-def _rotation_trail_matches_previous_pose(candidate, reference, expected_board) -> bool:
-    """Return True only when every rotation ghost is an exact remnant of the prior pose.
+def _rotation_trail_matches_previous_pose(candidate, reference, expected_board,
+                                            pose_history=None) -> bool:
+    """Return True only when every rotation ghost exactly matches a verified prior pose.
 
-    This is deliberately stricter than accepting a 2+2 split by cell count:
-    the full occupied delta must be explainable as the requested pose plus
-    precisely the visible cells of the immediately previous orientation.
-    Multi-step PostMessage rotations are serialized so this reference is one
-    actual quarter-turn behind, not several queued turns behind.
+    Rendered rotation trails can lag by more than one quarter-turn: a frame may
+    still contain the mask from an earlier, already verified intermediate pose.
+    Accept only an exact match to one of this same piece's verified poses, with
+    at most one gravity row of drift. Arbitrary 2+2 decompositions remain rejected.
     """
     try:
         active = getattr(candidate, "active", None)
@@ -958,19 +958,36 @@ def _rotation_trail_matches_previous_pose(candidate, reference, expected_board) 
         extras = observed.difference(target_cells)
         if not 1 <= len(extras) <= 2:
             return False
-        # Gravity may tick between the key press and the frame capture.
-        # Permit the previous mask at its original row or exactly one row lower;
-        # do not search an unrestricted sweep corridor for a convenient match.
-        for vertical_shift in (0, 1):
-            previous_cells = {
-                (int(reference.x) + int(dx), int(reference.y) + int(dy) + vertical_shift)
-                for dx, dy in ROTATIONS[reference.name][reference.rotation]
-                if 0 <= int(reference.x) + int(dx) < WIDTH
-                and 0 <= int(reference.y) + int(dy) + vertical_shift < HEIGHT
-            }
-            previous_only = previous_cells.difference(target_cells)
-            if previous_only and extras == previous_only:
-                return True
+
+        # The newest verified pose is normally the best match, but older
+        # verified poses must also be considered while the game clears stale
+        # render masks left by a serialized multi-turn rotation.
+        prior_poses = [reference]
+        if pose_history is not None:
+            prior_poses.extend(list(pose_history))
+        seen_poses = set()
+        for prior in reversed(prior_poses):
+            if prior is None or getattr(prior, "name", None) != active.name:
+                continue
+            prior_rotation = int(prior.rotation) % len(ROTATIONS[active.name])
+            pose_key = (
+                int(prior.x), int(prior.y), prior_rotation
+            )
+            if pose_key in seen_poses:
+                continue
+            seen_poses.add(pose_key)
+            # Gravity may tick between the verified pose and this frame.
+            for vertical_shift in (0, 1):
+                previous_cells = {
+                    (int(prior.x) + int(dx),
+                     int(prior.y) + int(dy) + vertical_shift)
+                    for dx, dy in ROTATIONS[active.name][prior_rotation]
+                    if 0 <= int(prior.x) + int(dx) < WIDTH
+                    and 0 <= int(prior.y) + int(dy) + vertical_shift < HEIGHT
+                }
+                previous_only = previous_cells.difference(target_cells)
+                if previous_only and extras == previous_only:
+                    return True
         return False
     except Exception:
         return False
@@ -982,7 +999,8 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
                               max_y_drift: float = 22.0,
                               require_clean_rotation_frame: bool = False,
                               diagnostic_trace: dict | None = None,
-                              diagnostic_context: dict | None = None):
+                              diagnostic_context: dict | None = None,
+                              pose_history=None):
     """Confirm a W turn from fresh frames while distinguishing exact prior-pose trails."""
     last_matching = None
     last_debug = "нет свежего кадра"
@@ -990,8 +1008,10 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
     stable_count = 0
     expected_arr = np.asarray(expected_board, dtype=np.uint8)
     wait_started = time.monotonic()
+    base_frame_limit = max(2, int(max_frames))
+    extra_confirmation_frames = 2
 
-    for frame_index in range(max(2, int(max_frames))):
+    for frame_index in range(base_frame_limit + extra_confirmation_frames):
         frame = grab_frame(source, fresh=True, timeout=0.8)
         # Prefer the orientation we explicitly asked the game to reach.
         # Without this constraint, a partially clipped S/Z/T piece can match
@@ -1034,7 +1054,9 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
             candidate.active is not None
             and int(candidate.active.y) < 0
             and len(candidate.active.cells) in (2, 3)
-            and _rotation_trail_matches_previous_pose(candidate, reference, expected_arr)
+            and _rotation_trail_matches_previous_pose(
+                candidate, reference, expected_arr, pose_history=pose_history
+            )
         )
         if diagnostic_trace is not None:
             sample = dict(diagnostic_context or {})
@@ -1136,6 +1158,45 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
             stable_pose = None
             stable_count = 0
 
+        # If a fully visible, clean target pose first appears on the final
+        # allotted frame, do not stop one frame before it can be confirmed.
+        # The same bounded extension applies to a trail exactly explained by
+        # one of this piece's previously verified poses.
+        if frame_index + 1 >= base_frame_limit:
+            active_now = candidate.active
+            locked_now = getattr(candidate, "locked_board", None)
+            locked_matches = False
+            if locked_now is not None:
+                locked_array = np.asarray(locked_now, dtype=np.uint8)
+                locked_matches = (
+                    locked_array.shape == expected_arr.shape
+                    and np.array_equal(locked_array, expected_arr)
+                )
+            required_for_extension = (
+                max(2, int(stable_frames))
+                if previous_pose_trail else max(1, int(stable_frames))
+            )
+            clean_full_pose = (
+                active_now is not None
+                and active_now.rotation == target_rotation
+                and len(active_now.cells) == 4
+                and not has_rotation_trail
+                and locked_matches
+            )
+            exact_historical_trail = (
+                active_now is not None
+                and active_now.rotation == target_rotation
+                and previous_pose_trail
+                and locked_matches
+            )
+            may_extend = (
+                stable_count >= 1
+                and stable_count < required_for_extension
+                and (clean_full_pose or exact_historical_trail)
+            )
+            if not may_extend:
+                break
+
     if last_matching is not None:
         frame, candidate = last_matching
         return frame, candidate, False, last_debug
@@ -1161,6 +1222,7 @@ def rotate_until_target(controller, source, config, current,
     max_no_progress_retries = 1 if high_gravity else 2
     rotations_count = len(ROTATIONS[current.name])
     rotation_trace = {"attempts": [], "samples": [], "_frames": []}
+    verified_pose_history = [current]
     round_number = 0
     # Multi-W PostMessage bursts can leave an ambiguous 2+2 split at the top
     # of the board. Serialize every multi-turn W sequence, not only late-game
@@ -1279,6 +1341,7 @@ def rotate_until_target(controller, source, config, current,
                 "start_y": int(current.y),
                 "from_rotation": int(previous_rotation),
             },
+            pose_history=verified_pose_history,
         )
         if confirmed and checked is not None and checked.active is not None:
             current = checked.active
@@ -1287,6 +1350,7 @@ def rotate_until_target(controller, source, config, current,
                 print(f"  Поворот подтверждён: rot={current.rotation}, x={current.x}, y={current.y}; {detail}")
                 return current, latest_observation, None
             if serialized_rotation:
+                verified_pose_history.append(current)
                 print(
                     f"  Промежуточный поворот подтверждён: rot={current.rotation}, "
                     f"x={current.x}, y={current.y}; продолжаю после проверки кадра."
@@ -1327,6 +1391,7 @@ def rotate_until_target(controller, source, config, current,
                     "start_y": int(current.y),
                     "from_rotation": int(previous_rotation),
                 },
+                pose_history=verified_pose_history,
             )
             if late_confirmed and late_checked is not None and late_checked.active is not None:
                 current = late_checked.active
@@ -1336,6 +1401,7 @@ def rotate_until_target(controller, source, config, current,
                           f"rot={current.rotation}, x={current.x}, y={current.y}; {late_detail}")
                     return current, latest_observation, None
                 if serialized_rotation:
+                    verified_pose_history.append(current)
                     print(
                         f"  Запоздалый шаг W подтверждён без повторного нажатия: "
                         f"rot={current.rotation}, x={current.x}, y={current.y}; "
