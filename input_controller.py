@@ -1,10 +1,49 @@
 """Foreground and window-message keyboard controllers."""
 from __future__ import annotations
 
+import atexit
 import ctypes
 from ctypes import wintypes
 import sys
 import time
+
+
+_TIMER_RESOLUTION_DLL = None
+_TIMER_RESOLUTION_ACTIVE = False
+
+
+def _release_process_timer_resolution() -> None:
+    global _TIMER_RESOLUTION_ACTIVE
+    if not _TIMER_RESOLUTION_ACTIVE or _TIMER_RESOLUTION_DLL is None:
+        return
+    try:
+        _TIMER_RESOLUTION_DLL.timeEndPeriod(1)
+    except Exception:
+        pass
+    _TIMER_RESOLUTION_ACTIVE = False
+
+
+def _enable_process_timer_resolution() -> bool:
+    global _TIMER_RESOLUTION_DLL, _TIMER_RESOLUTION_ACTIVE
+    if _TIMER_RESOLUTION_ACTIVE:
+        return True
+    if sys.platform != "win32":
+        return False
+    try:
+        winmm = ctypes.WinDLL("winmm", use_last_error=True)
+        winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+        winmm.timeBeginPeriod.restype = wintypes.UINT
+        winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+        winmm.timeEndPeriod.restype = wintypes.UINT
+        if winmm.timeBeginPeriod(1) != 0:
+            return False
+        _TIMER_RESOLUTION_DLL = winmm
+        _TIMER_RESOLUTION_ACTIVE = True
+        atexit.register(_release_process_timer_resolution)
+        return True
+    except Exception:
+        return False
+
 
 class InputController:
     """Legacy input: sends keys to the foreground application."""
@@ -145,6 +184,7 @@ class WindowMessageInputController:
                  correction_gap_seconds: float = 0.012):
         if sys.platform != "win32":
             raise OSError("Фоновый ввод WM_* доступен только в Windows")
+        self.high_resolution_timer_active = _enable_process_timer_resolution()
         self.hwnd, self.title = _find_hwnd(window_title)
         self.hold_seconds = max(0.015, float(hold_seconds))
         self.gap_seconds = max(0.0, float(gap_seconds))
@@ -303,7 +343,8 @@ class WindowMessageInputController:
         # Cristalix while its input queue was busy. Use a slightly shorter
         # reliable pulse than the normal batch, but keep a real release gap.
         hold = min(max(self.move_hold_seconds, 0.027), 0.030)
-        gap = min(max(self.move_gap_seconds, 0.002), 0.003)
+        # Separate same-key presses by a visible game-loop release interval.
+        gap = min(max(self.move_gap_seconds, 0.018), 0.020)
         for _ in range(abs(delta)):
             self._tap_with_timing(key, hold, gap)
 
@@ -357,7 +398,7 @@ class WindowMessageInputController:
         # Do not repeat the very short urgent pulse that may have been missed.
         # The caller waits for the input queue to drain before reaching here.
         hold = min(max(self.move_hold_seconds, 0.030), 0.035)
-        gap = min(max(self.move_gap_seconds, 0.005), 0.008)
+        gap = min(max(self.move_gap_seconds, 0.018), 0.020)
         for _ in range(abs(delta)):
             self._tap_with_timing(key, hold, gap)
 

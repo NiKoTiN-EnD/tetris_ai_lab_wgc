@@ -487,11 +487,9 @@ def _update_gravity_rate(previous: float, vertical_drift: int, elapsed: float) -
         observed = min(60.0, float(vertical_drift) / elapsed)
         if previous <= 0.0:
             return observed
-        return min(60.0, 0.65 * previous + 0.35 * observed)
-    # No vertical movement in one short sample is very weak evidence at high
-    # levels: the discrete gravity tick may simply not have fired between frames.
-    # Decay slowly so a few no-fall observations do not switch off the pre-rotate
-    # safety path on a level whose gravity is still fast.
+        if observed >= previous:
+            return min(60.0, 0.25 * previous + 0.75 * observed)
+        return min(60.0, 0.90 * previous + 0.10 * observed)
     return previous * 0.995
 
 
@@ -509,17 +507,35 @@ def _horizontal_step_seconds(controller, urgent: bool, correction: bool = False,
             gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.010), 0.014)
         elif correction:
             hold = min(max(float(getattr(controller, "move_hold_seconds", 0.018)), 0.030), 0.035)
-            gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.005), 0.008)
+            if high_gravity:
+                gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.018), 0.020)
+            else:
+                gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.005), 0.008)
         elif high_gravity:
             hold = min(max(float(getattr(controller, "move_hold_seconds", 0.018)), 0.027), 0.030)
-            gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.002), 0.003)
+            gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.018), 0.020)
         else:
             hold = min(max(float(getattr(controller, "move_hold_seconds", 0.018)), 0.022), 0.024)
             gap = min(max(float(getattr(controller, "move_gap_seconds", 0.003)), 0.001), 0.002)
-        return max(0.005, hold + gap + 0.001)
+        configured_step = max(0.005, hold + gap + 0.001)
+        observed_step = max(0.0, float(getattr(controller, "_observed_horizontal_step_seconds", 0.0)))
+        return max(configured_step, observed_step * 1.08)
     hold = float(getattr(controller, "hold_seconds", 0.055))
     gap = float(getattr(controller, "gap_seconds", 0.12))
     return max(0.035, hold + gap + 0.020)
+
+
+def _record_horizontal_step_seconds(controller, delta: int, elapsed: float) -> None:
+    steps = abs(int(delta))
+    if steps <= 0:
+        return
+    sample = max(0.005, float(elapsed) / steps)
+    previous = max(0.0, float(getattr(controller, "_observed_horizontal_step_seconds", 0.0)))
+    try:
+        setattr(controller, "_observed_horizontal_step_seconds",
+                sample if previous <= 0.0 else max(sample, previous * 0.97))
+    except Exception:
+        pass
 
 
 def _horizontal_step_budget(locked_board, current: ActivePiece,
@@ -542,16 +558,20 @@ def _horizontal_step_budget(locked_board, current: ActivePiece,
     remaining_drop = max(0, int(outcome[2]))
     if remaining_drop == 0:
         return 0
-    time_to_land = remaining_drop / max(1.0, float(gravity_rate))
-    # capture_latency_estimate measures the whole closed-loop confirmation
-    # (sometimes several frames), not just the next WGC frame. Charging that
-    # entire value before movement made the planner report zero reachable
-    # columns at level 11 even though a compact A/D batch still fit.
-    capture_allowance = min(
-        max(0.012, float(capture_latency)),
-        0.055 if gravity_rate >= 6.0 else 0.085,
-    )
-    usable_time = max(0.0, time_to_land - capture_allowance - 0.012)
+    rate = max(1.0, float(gravity_rate))
+    if rate >= 8.0:
+        rate *= 1.08
+    time_to_land = remaining_drop / rate
+    if gravity_rate >= 12.0:
+        capture_allowance = min(0.085, max(0.050, float(capture_latency) * 0.75))
+        safety_allowance = 0.020
+    elif gravity_rate >= 6.0:
+        capture_allowance = min(0.095, max(0.045, float(capture_latency) * 0.75))
+        safety_allowance = 0.018
+    else:
+        capture_allowance = min(max(0.012, float(capture_latency)), 0.085)
+        safety_allowance = 0.012
+    usable_time = max(0.0, time_to_land - capture_allowance - safety_allowance)
     return max(0, int(usable_time / max(0.005, step_seconds)))
 
 
@@ -1494,7 +1514,8 @@ def wait_for_stable_active_pose(source, config, reference, expected_name: str,
                                 min_settle_seconds: float = 0.0,
                                 motion_direction: int | None = None,
                                 diagnostic_trace: dict | None = None,
-                                diagnostic_context: dict | None = None):
+                                diagnostic_context: dict | None = None,
+                                fast_confirm_x: int | None = None):
     """Track each fresh frame from the last observed pose, never from a stale anchor.
 
     The previous implementation reused the first reference pose for every WGC
@@ -1613,6 +1634,18 @@ def wait_for_stable_active_pose(source, config, reference, expected_name: str,
         last_tracked_x = observed_x
 
         elapsed = time.monotonic() - wait_started
+        if (
+            fast_confirm_x is not None
+            and observed_x == int(fast_confirm_x)
+            and len(obs.active.cells) == 4
+            and int(obs.active.y) >= 0
+            and elapsed >= max(0.010, float(min_settle_seconds))
+        ):
+            last_reason = (
+                f"целевая X={observed_x} подтверждена одним свежим кадром; "
+                "все 4 клетки видимы, закреплённое поле не изменилось"
+            )
+            return frame, obs, None
         unchanged_from_start = previous_x is not None and observed_x == int(previous_x)
         # Do not label a successfully captured, correctly recognized frame as
         # "no fresh frame" merely because the same X has not yet passed the
@@ -2338,10 +2371,16 @@ def main() -> None:
                             pre_start_rotation = int(current.rotation)
                             pre_move_started = time.monotonic()
                             fast_pre_move = getattr(
-                                controller, "move_horizontal_fast",
-                                getattr(controller, "move_horizontal_urgent", controller.move_horizontal),
+                                controller,
+                                "move_horizontal_urgent" if pre_high_gravity else "move_horizontal_fast",
+                                getattr(controller, "move_horizontal_fast", controller.move_horizontal),
                             )
+                            pre_input_started = time.monotonic()
                             fast_pre_move(pre_rotation_delta)
+                            _record_horizontal_step_seconds(
+                                controller, pre_rotation_delta,
+                                time.monotonic() - pre_input_started,
+                            )
                             pre_frame, pre_obs, pre_error = wait_for_stable_active_pose(
                                 capture, config, current, current.name, obs.locked_board,
                                 expected_x=pre_rotation_x, stable_frames=1, max_frames=4,
@@ -2349,6 +2388,9 @@ def main() -> None:
                                 no_progress_grace_seconds=0.025,
                                 min_settle_seconds=0.0,
                                 motion_direction=1 if pre_rotation_delta > 0 else -1,
+                                fast_confirm_x=(
+                                    pre_rotation_x if hasattr(controller, "user32") else None
+                                ),
                             )
                             pre_move_elapsed = max(0.001, time.monotonic() - pre_move_started)
 
@@ -2962,6 +3004,7 @@ def main() -> None:
 
                         input_elapsed = max(0.0, time.monotonic() - action_started_local)
                         attempt_record["input_elapsed_ms"] = round(input_elapsed * 1000.0, 1)
+                        _record_horizontal_step_seconds(controller, delta, input_elapsed)
                         capture_started = time.monotonic()
                         diagnostic_context = {
                             "turn": int(moves_done + 1),
@@ -3009,6 +3052,10 @@ def main() -> None:
                                 motion_direction=1 if delta > 0 else -1,
                                 diagnostic_trace=movement_trace,
                                 diagnostic_context=diagnostic_context,
+                                fast_confirm_x=(
+                                    int(current.x) + int(delta)
+                                    if postmessage_fast and high_gravity_mode else None
+                                ),
                             )
                             no_horizontal_progress = (
                                 out_obs is not None and out_obs.active is not None
@@ -3060,6 +3107,10 @@ def main() -> None:
                                     motion_direction=1 if delta > 0 else -1,
                                     diagnostic_trace=movement_trace,
                                     diagnostic_context={**diagnostic_context, "phase": phase + "_passive"},
+                                    fast_confirm_x=(
+                                        int(current.x) + int(delta)
+                                        if postmessage_fast and high_gravity_mode else None
+                                    ),
                                 )
                                 if late_error is None:
                                     out_frame, out_obs, out_error = late_frame, late_obs, None
@@ -3242,13 +3293,11 @@ def main() -> None:
                         )
                         if hasattr(controller, "user32"):
                             if final_retry:
-                                # Budget for both the longer key pulse and the
-                                # full confirmation grace, not just one screenshot.
                                 feedback_capture = min(0.360, max(0.280, capture_latency_estimate * 2.20))
-                            elif high_gravity_mode and retry_time_to_land >= 0.60:
-                                feedback_capture = min(0.120, max(0.060, capture_latency_estimate * 1.20))
+                            elif high_gravity_mode:
+                                feedback_capture = min(0.150, max(0.060, capture_latency_estimate * 0.85))
                             else:
-                                feedback_capture = min(0.040, max(0.020, capture_latency_estimate))
+                                feedback_capture = min(0.060, max(0.025, capture_latency_estimate))
                         elif high_gravity_mode:
                             feedback_capture = min(0.026, max(0.016, capture_latency_estimate))
                         else:
