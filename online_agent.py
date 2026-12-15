@@ -1001,45 +1001,38 @@ def _wait_for_rotation_target(source, config, reference, expected_board,
         last_matching = (frame, candidate)
         if candidate.active.rotation == target_rotation:
             has_rotation_trail = "очищен след поворота" in candidate.debug_message
-            trail_match = re.search(
-                r"очищен след поворота\s+(\d+)\s+кл\.", candidate.debug_message
-            )
-            trail_cells = int(trail_match.group(1)) if trail_match else 0
-            # A piece can legitimately be clipped by the top edge at spawn.
-            # In that case the delta tracker may leave one old render cell as a
-            # rotation trail even though the target pose and locked board are
-            # otherwise exact. Accept only this narrow case, and still require
-            # two consecutive fresh frames with the same target pose.
-            top_clipped_rotation_trail = (
-                int(candidate.active.y) < 0
-                and 2 <= len(candidate.active.cells) <= 3
-                and 1 <= trail_cells <= 2
-                # Some top-clipped J/L/T poses expose only two active cells;
-                # a single stale render cell then makes 2 + 1 = 3, not four.
-                # The tracker has already constrained the trail to the same
-                # piece's swept rotation corridor and verified the locked board.
-                and 3 <= len(candidate.active.cells) + trail_cells <= 4
-            )
-            if (require_clean_rotation_frame and has_rotation_trail
-                    and not top_clipped_rotation_trail):
-                # Larger trails still indicate that queued intermediate
-                # rotations may be visible. Do not start A/D until they clear.
+
+            # Partial top-clipped poses are tracking hints, not proof of a
+            # completed rotation. Earlier runs accepted 2-3 visible cells plus
+            # a stale render cell and could send Space in the previous
+            # orientation. Wait until the game renders all four logical cells.
+            if int(candidate.active.y) < 0 or len(candidate.active.cells) != 4:
+                stable_pose = None
+                stable_count = 0
+                last_debug = (
+                    f"{candidate.debug_message}; ожидание полной фигуры 4/4"
+                )
+                continue
+
+            # A complete target mask is still transitional if old/intermediate
+            # rotation pixels remain in the frame. Require a clean render.
+            if has_rotation_trail:
                 stable_pose = None
                 stable_count = 0
                 last_debug = (
                     f"{candidate.debug_message}; ожидание кадра без следа поворота"
                 )
                 continue
+
             pose = (int(candidate.active.x), int(candidate.active.rotation))
             if pose == stable_pose:
                 stable_count += 1
             else:
                 stable_pose = pose
                 stable_count = 1
-            required_stable_frames = (
-                max(2, int(stable_frames))
-                if top_clipped_rotation_trail else max(1, int(stable_frames))
-            )
+            # Always require two consecutive fresh, full-cell, trail-free
+            # observations before horizontal movement or hard drop.
+            required_stable_frames = max(2, int(stable_frames))
             if stable_count >= required_stable_frames:
                 return frame, candidate, True, last_debug
         else:
@@ -1126,7 +1119,9 @@ def rotate_until_target(controller, source, config, current,
         frame, checked, confirmed, detail = _wait_for_rotation_target(
             source, config, current, expected_board, verification_rotation,
             max_frames=(
-                4 if batch_needs_settle and (urgent or current.y >= 2)
+                14 if int(current.y) <= 1 or len(current.cells) < 4
+                else 8 if int(current.y) <= 4
+                else 4 if batch_needs_settle and (urgent or current.y >= 2)
                 else 3 if (urgent or current.y >= 2)
                 else 6
             ),
